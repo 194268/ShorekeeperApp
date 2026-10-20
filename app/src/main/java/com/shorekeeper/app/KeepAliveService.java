@@ -20,11 +20,10 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /**
- * M3.3 前台服务 — SSE 守听 + 回复完成通知 + 断线补课 + 双管道通知
- * v0.3.3: PC端(VCPChat)生成的回复也通知——它的完成只体现为history变化(不经过桥,无chat-end),
- *        故history游标发现"未见过的assistant末条+App后台"即通知。
- *        去重护栏: ①chat-end后5秒内的history视为同一条(桥生成的回复会先后触发两事件)
- *                 ②postAlert 4秒兜底防双报 ③前台抑制沿用。
+ * M3.4 前台服务 — SSE 守听 + 回复完成通知 + 断线补课 + 双管道 + 跨话题
+ * v0.3.4: 桥新增 topic-activity 轻量事件(非当前话题文件变化时广播)——
+ *        PC 在其他话题的回复,手机也能收到通知(带话题名)。
+ *        独立游标 lastActivityId;chat-end去重窗/节流/前台抑制沿用。
  */
 public class KeepAliveService extends Service {
 
@@ -46,6 +45,7 @@ public class KeepAliveService extends Service {
     private boolean firstHistoryAfterReconnect = false;
     private long lastChatEndSeenAt = 0L;
     private long lastPostAlertAt = 0L;
+    private String lastActivityId = null;   // topic-activity 跨话题游标
 
     private NotificationManager nm;
 
@@ -133,21 +133,21 @@ public class KeepAliveService extends Service {
                 reason = j.optString("reason", "");
             } catch (Exception ignored) {}
             boolean cancelled = "cancelled_by_user".equals(reason);
-            // 无论前台抑制与否都记录时刻——紧随其后的history是同一条,去重用
             lastChatEndSeenAt = System.currentTimeMillis();
             if (!MainActivity.isForeground) {
                 postAlert(cancelled ? "生成已中止" : "回复已完成，点击回到海岸");
             }
         } else if ("history".equals(event)) {
             handleHistory(data);
+        } else if ("topic-activity".equals(event)) {
+            handleTopicActivity(data);
         }
     }
 
     /**
-     * 双管道通知核心:
-     * ①重连补课(断线期间错过的回复,重连后首条history对比游标)
-     * ②在线管道(PC端VCPChat等外部客户端写盘,无chat-end,只表现为history变化)
-     * 去重: chat-end后5秒内的history视为桥自产回复的同一条,只更新游标不通知。
+     * 双管道通知(当前话题):
+     * ①重连补课 ②在线管道(PC写当前话题,无chat-end)。
+     * 去重: chat-end后5秒内的history视为同一条。
      */
     private void handleHistory(String data) {
         try {
@@ -176,11 +176,41 @@ public class KeepAliveService extends Service {
         }
     }
 
+    /**
+     * 跨话题管道(v0.3.4): 桥的全话题哨兵发现非当前话题文件变化,
+     * 末条为未见过的assistant且App后台 → 通知(带话题名)。
+     */
+    private void handleTopicActivity(String data) {
+        try {
+            JSONObject j = new JSONObject(data);
+            String lastId = j.optString("lastId", "");
+            if (lastId.isEmpty()) return;
+            String lastRole = j.optString("lastRole", "");
+            boolean isNew = lastActivityId == null || !lastId.equals(lastActivityId);
+            if (isNew && "assistant".equals(lastRole) && !MainActivity.isForeground) {
+                boolean justHadChatEnd =
+                        System.currentTimeMillis() - lastChatEndSeenAt < CHAT_END_DEDUPE_MS;
+                if (!justHadChatEnd) {
+                    JSONObject t = j.optJSONObject("topic");
+                    String tn = (t != null) ? t.optString("name", "") : "";
+                    if (tn.isEmpty()) {
+                        postAlert("回复已完成，点击回到海岸");
+                    } else {
+                        if (tn.length() > 10) tn = tn.substring(0, 10);
+                        postAlert("「" + tn + "」回复已完成，点击回到海岸");
+                    }
+                }
+            }
+            lastActivityId = lastId;
+        } catch (Exception ignored) {
+        }
+    }
+
     // ---------- 通知 ----------
 
     private void postAlert(String text) {
         long now = System.currentTimeMillis();
-        if (now - lastPostAlertAt < ALERT_THROTTLE_MS) return; // 双报兜底
+        if (now - lastPostAlertAt < ALERT_THROTTLE_MS) return;
         lastPostAlertAt = now;
 
         Intent open = new Intent(this, MainActivity.class);
