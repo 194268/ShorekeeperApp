@@ -20,10 +20,11 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /**
- * M3.2 前台服务 — SSE 守听 + 回复完成通知 + 断线补课
- * v0.3.2: ①history重连补发(断线期间错过chat-end的回复,重连后对比末条消息补通知)
- *        ②onTaskRemoved自愈+stopWithTask=false(对抗任务卡滑掉连坐杀)
- *        ③singleTask配合,点通知秒回
+ * M3.3 前台服务 — SSE 守听 + 回复完成通知 + 断线补课 + 双管道通知
+ * v0.3.3: PC端(VCPChat)生成的回复也通知——它的完成只体现为history变化(不经过桥,无chat-end),
+ *        故history游标发现"未见过的assistant末条+App后台"即通知。
+ *        去重护栏: ①chat-end后5秒内的history视为同一条(桥生成的回复会先后触发两事件)
+ *                 ②postAlert 4秒兜底防双报 ③前台抑制沿用。
  */
 public class KeepAliveService extends Service {
 
@@ -33,15 +34,18 @@ public class KeepAliveService extends Service {
     private static final int STATUS_NOTIF_ID = 1;
     private static final int ALERT_NOTIF_ID = 2;
     private static final String EVENTS_URL = "http://100.102.28.66:7777/api/events";
+    private static final long CHAT_END_DEDUPE_MS = 5000;
+    private static final long ALERT_THROTTLE_MS = 4000;
 
     private Thread sseThread;
     private volatile boolean running = true;
     private volatile boolean online = false;
     private long backoffMs = 3000;
 
-    // 断线补课状态
-    private String lastMsgId = null;              // 上次见过的末条消息id
-    private boolean firstHistoryAfterReconnect = false; // 重连后首条history标记
+    private String lastMsgId = null;
+    private boolean firstHistoryAfterReconnect = false;
+    private long lastChatEndSeenAt = 0L;
+    private long lastPostAlertAt = 0L;
 
     private NotificationManager nm;
 
@@ -80,7 +84,7 @@ public class KeepAliveService extends Service {
             try {
                 conn = (HttpURLConnection) new URL(EVENTS_URL).openConnection();
                 conn.setConnectTimeout(8000);
-                conn.setReadTimeout(60000); // NAT静默掐线保险丝
+                conn.setReadTimeout(60000);
                 conn.setRequestProperty("Accept", "text/event-stream");
 
                 int code = conn.getResponseCode();
@@ -91,7 +95,7 @@ public class KeepAliveService extends Service {
                 }
                 setOnline(true);
                 backoffMs = 3000;
-                firstHistoryAfterReconnect = true; // 桥将在连接后即推全量history→补课窗口
+                firstHistoryAfterReconnect = true;
 
                 BufferedReader reader = new BufferedReader(
                         new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
@@ -129,19 +133,21 @@ public class KeepAliveService extends Service {
                 reason = j.optString("reason", "");
             } catch (Exception ignored) {}
             boolean cancelled = "cancelled_by_user".equals(reason);
+            // 无论前台抑制与否都记录时刻——紧随其后的history是同一条,去重用
+            lastChatEndSeenAt = System.currentTimeMillis();
             if (!MainActivity.isForeground) {
                 postAlert(cancelled ? "生成已中止" : "回复已完成，点击回到海岸");
             }
         } else if ("history".equals(event)) {
             handleHistory(data);
         }
-        // chat-delta 不扰民
     }
 
     /**
-     * 断线补课: 重连后首条history里,若末条消息是新的assistant回复且App在后台,
-     * 补发通知(救回深度休眠断网期间错过的chat-end)。
-     * 在线期间的history推送(如PC端聊天触发)只更新游标不通知——保持chat-end语义纯净。
+     * 双管道通知核心:
+     * ①重连补课(断线期间错过的回复,重连后首条history对比游标)
+     * ②在线管道(PC端VCPChat等外部客户端写盘,无chat-end,只表现为history变化)
+     * 去重: chat-end后5秒内的history视为桥自产回复的同一条,只更新游标不通知。
      */
     private void handleHistory(String data) {
         try {
@@ -152,24 +158,31 @@ public class KeepAliveService extends Service {
             String id = last.optString("id", "");
             if (id.isEmpty()) return;
 
+            boolean isNew = lastMsgId != null && !id.equals(lastMsgId);
             boolean isCatchUp = firstHistoryAfterReconnect;
             firstHistoryAfterReconnect = false;
 
-            if (lastMsgId != null && !id.equals(lastMsgId)
-                    && isCatchUp
+            if (isNew
                     && "assistant".equals(last.optString("role", ""))
                     && !MainActivity.isForeground) {
-                postAlert("回复已完成，点击回到海岸");
+                boolean justHadChatEnd =
+                        System.currentTimeMillis() - lastChatEndSeenAt < CHAT_END_DEDUPE_MS;
+                if (isCatchUp || !justHadChatEnd) {
+                    postAlert("回复已完成，点击回到海岸");
+                }
             }
             lastMsgId = id;
         } catch (Exception ignored) {
-            // 解析失败宁可漏报不可误报
         }
     }
 
     // ---------- 通知 ----------
 
     private void postAlert(String text) {
+        long now = System.currentTimeMillis();
+        if (now - lastPostAlertAt < ALERT_THROTTLE_MS) return; // 双报兜底
+        lastPostAlertAt = now;
+
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open,
@@ -220,7 +233,6 @@ public class KeepAliveService extends Service {
         return START_STICKY;
     }
 
-    /** 任务卡被滑掉时自愈重启(与Manifest stopWithTask=false双保险) */
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         Intent restart = new Intent(this, KeepAliveService.class);
