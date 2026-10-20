@@ -19,9 +19,11 @@
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
+        <!-- launchMode=singleTask: 点击通知秒回已有实例,不重建Activity -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -29,9 +31,11 @@
             </intent-filter>
         </activity>
 
+        <!-- stopWithTask=false: 用户滑掉任务卡时服务不连坐停止 -->
         <service
             android:name=".KeepAliveService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
 
     </application>

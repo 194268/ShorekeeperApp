@@ -10,6 +10,7 @@ import android.media.AudioAttributes;
 import android.media.RingtoneManager;
 import android.os.IBinder;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -19,14 +20,14 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /**
- * M3 前台服务 — SSE 守听 + 回复完成通知 + 海岸状态
- * v0.3.1: 通知渠道版本化v2(渠道属性一次创建永久固化,升级必须换ID)
- *        +显式声音URI+震动节奏+CATEGORY_MESSAGE+PRIORITY兼容
+ * M3.2 前台服务 — SSE 守听 + 回复完成通知 + 断线补课
+ * v0.3.2: ①history重连补发(断线期间错过chat-end的回复,重连后对比末条消息补通知)
+ *        ②onTaskRemoved自愈+stopWithTask=false(对抗任务卡滑掉连坐杀)
+ *        ③singleTask配合,点通知秒回
  */
 public class KeepAliveService extends Service {
 
     private static final String STATUS_CHANNEL = "shorekeeper_status";
-    // v2: 旧ID shorekeeper_alerts 的属性已被系统固化,新ID携带完整打扰申请
     private static final String ALERT_CHANNEL = "shorekeeper_alerts_v2";
     private static final String ALERT_CHANNEL_LEGACY = "shorekeeper_alerts";
     private static final int STATUS_NOTIF_ID = 1;
@@ -37,6 +38,11 @@ public class KeepAliveService extends Service {
     private volatile boolean running = true;
     private volatile boolean online = false;
     private long backoffMs = 3000;
+
+    // 断线补课状态
+    private String lastMsgId = null;              // 上次见过的末条消息id
+    private boolean firstHistoryAfterReconnect = false; // 重连后首条history标记
+
     private NotificationManager nm;
 
     @Override
@@ -49,7 +55,6 @@ public class KeepAliveService extends Service {
 
             NotificationChannel alerts = new NotificationChannel(
                     ALERT_CHANNEL, "回复提醒", NotificationManager.IMPORTANCE_HIGH);
-            // 显式申请: 声音+震动+锁屏可见——ColorOS等OEM对侧载应用默认静默,渠道自带完整属性更易被尊重
             alerts.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
                     new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_NOTIFICATION)
@@ -60,7 +65,6 @@ public class KeepAliveService extends Service {
             alerts.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             nm.createNotificationChannel(status);
             nm.createNotificationChannel(alerts);
-            // 清理被固化的旧渠道,避免设置页出现两条"回复提醒"
             nm.deleteNotificationChannel(ALERT_CHANNEL_LEGACY);
         }
         startForeground(STATUS_NOTIF_ID, buildStatusNotif("守望中 — 正在连接海岸…"));
@@ -76,7 +80,7 @@ public class KeepAliveService extends Service {
             try {
                 conn = (HttpURLConnection) new URL(EVENTS_URL).openConnection();
                 conn.setConnectTimeout(8000);
-                conn.setReadTimeout(60000); // NAT静默掐线保险丝:60s无数据=断线
+                conn.setReadTimeout(60000); // NAT静默掐线保险丝
                 conn.setRequestProperty("Accept", "text/event-stream");
 
                 int code = conn.getResponseCode();
@@ -86,14 +90,14 @@ public class KeepAliveService extends Service {
                     continue;
                 }
                 setOnline(true);
-                backoffMs = 3000; // 连接成功,退避归零
+                backoffMs = 3000;
+                firstHistoryAfterReconnect = true; // 桥将在连接后即推全量history→补课窗口
 
                 BufferedReader reader = new BufferedReader(
                         new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
                 String line;
                 String event = null;
                 StringBuilder data = new StringBuilder();
-                // SSE帧: event:行 data:行 空行=事件边界; retry:/注释行忽略
                 while (running && (line = reader.readLine()) != null) {
                     if (line.isEmpty()) {
                         if (event != null && data.length() > 0) {
@@ -107,7 +111,7 @@ public class KeepAliveService extends Service {
                         data.append(line.substring(5).trim());
                     }
                 }
-                setOnline(false); // 流正常结束=服务端关闭
+                setOnline(false);
             } catch (Exception e) {
                 setOnline(false);
             } finally {
@@ -118,15 +122,48 @@ public class KeepAliveService extends Service {
     }
 
     private void handleEvent(String event, String data) {
-        if (!"chat-end".equals(event)) return; // chat-delta/history不扰民
-        String reason = "";
+        if ("chat-end".equals(event)) {
+            String reason = "";
+            try {
+                JSONObject j = new JSONObject(data);
+                reason = j.optString("reason", "");
+            } catch (Exception ignored) {}
+            boolean cancelled = "cancelled_by_user".equals(reason);
+            if (!MainActivity.isForeground) {
+                postAlert(cancelled ? "生成已中止" : "回复已完成，点击回到海岸");
+            }
+        } else if ("history".equals(event)) {
+            handleHistory(data);
+        }
+        // chat-delta 不扰民
+    }
+
+    /**
+     * 断线补课: 重连后首条history里,若末条消息是新的assistant回复且App在后台,
+     * 补发通知(救回深度休眠断网期间错过的chat-end)。
+     * 在线期间的history推送(如PC端聊天触发)只更新游标不通知——保持chat-end语义纯净。
+     */
+    private void handleHistory(String data) {
         try {
             JSONObject j = new JSONObject(data);
-            reason = j.optString("reason", "");
-        } catch (Exception ignored) {}
-        boolean cancelled = "cancelled_by_user".equals(reason);
-        if (!MainActivity.isForeground) {
-            postAlert(cancelled ? "生成已中止" : "回复已完成，点击回到海岸");
+            JSONArray msgs = j.optJSONArray("messages");
+            if (msgs == null || msgs.length() == 0) return;
+            JSONObject last = msgs.getJSONObject(msgs.length() - 1);
+            String id = last.optString("id", "");
+            if (id.isEmpty()) return;
+
+            boolean isCatchUp = firstHistoryAfterReconnect;
+            firstHistoryAfterReconnect = false;
+
+            if (lastMsgId != null && !id.equals(lastMsgId)
+                    && isCatchUp
+                    && "assistant".equals(last.optString("role", ""))
+                    && !MainActivity.isForeground) {
+                postAlert("回复已完成，点击回到海岸");
+            }
+            lastMsgId = id;
+        } catch (Exception ignored) {
+            // 解析失败宁可漏报不可误报
         }
     }
 
@@ -145,8 +182,8 @@ public class KeepAliveService extends Service {
          .setSmallIcon(R.drawable.ic_launcher)
          .setContentIntent(pi)
          .setAutoCancel(true)
-         .setCategory(Notification.CATEGORY_MESSAGE)      // 按消息类呈现,部分OEM据此放行横幅
-         .setPriority(Notification.PRIORITY_HIGH);        // <26主判据;部分OEM在26+仍参考
+         .setCategory(Notification.CATEGORY_MESSAGE)
+         .setPriority(Notification.PRIORITY_HIGH);
         nm.notify(ALERT_NOTIF_ID, b.build());
     }
 
@@ -172,7 +209,7 @@ public class KeepAliveService extends Service {
     private void sleepBackoff() {
         try {
             Thread.sleep(backoffMs);
-            backoffMs = Math.min(backoffMs * 2, 30000); // 3s→6s→…→30s封顶
+            backoffMs = Math.min(backoffMs * 2, 30000);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -181,6 +218,18 @@ public class KeepAliveService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         return START_STICKY;
+    }
+
+    /** 任务卡被滑掉时自愈重启(与Manifest stopWithTask=false双保险) */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        Intent restart = new Intent(this, KeepAliveService.class);
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(restart);
+        } else {
+            startService(restart);
+        }
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
