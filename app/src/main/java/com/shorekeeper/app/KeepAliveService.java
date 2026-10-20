@@ -6,6 +6,8 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
 import android.os.IBinder;
 
 import org.json.JSONObject;
@@ -18,14 +20,15 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * M3 前台服务 — SSE 守听 + 回复完成通知 + 海岸状态
- * SSE 连接活性 = 在线信号(HEAD探针退役);
- * chat-end → HIGH通道通知(App前台时抑制);
- * 断线/读超时 → 3s起步指数退避重连。
+ * v0.3.1: 通知渠道版本化v2(渠道属性一次创建永久固化,升级必须换ID)
+ *        +显式声音URI+震动节奏+CATEGORY_MESSAGE+PRIORITY兼容
  */
 public class KeepAliveService extends Service {
 
     private static final String STATUS_CHANNEL = "shorekeeper_status";
-    private static final String ALERT_CHANNEL = "shorekeeper_alerts";
+    // v2: 旧ID shorekeeper_alerts 的属性已被系统固化,新ID携带完整打扰申请
+    private static final String ALERT_CHANNEL = "shorekeeper_alerts_v2";
+    private static final String ALERT_CHANNEL_LEGACY = "shorekeeper_alerts";
     private static final int STATUS_NOTIF_ID = 1;
     private static final int ALERT_NOTIF_ID = 2;
     private static final String EVENTS_URL = "http://100.102.28.66:7777/api/events";
@@ -43,11 +46,22 @@ public class KeepAliveService extends Service {
         if (android.os.Build.VERSION.SDK_INT >= 26) {
             NotificationChannel status = new NotificationChannel(
                     STATUS_CHANNEL, "海岸状态", NotificationManager.IMPORTANCE_LOW);
+
             NotificationChannel alerts = new NotificationChannel(
                     ALERT_CHANNEL, "回复提醒", NotificationManager.IMPORTANCE_HIGH);
+            // 显式申请: 声音+震动+锁屏可见——ColorOS等OEM对侧载应用默认静默,渠道自带完整属性更易被尊重
+            alerts.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+                    new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build());
             alerts.enableVibration(true);
+            alerts.setVibrationPattern(new long[]{0, 400, 200, 400});
+            alerts.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             nm.createNotificationChannel(status);
             nm.createNotificationChannel(alerts);
+            // 清理被固化的旧渠道,避免设置页出现两条"回复提醒"
+            nm.deleteNotificationChannel(ALERT_CHANNEL_LEGACY);
         }
         startForeground(STATUS_NOTIF_ID, buildStatusNotif("守望中 — 正在连接海岸…"));
         sseThread = new Thread(this::sseLoop, "shorekeeper-sse");
@@ -130,7 +144,9 @@ public class KeepAliveService extends Service {
          .setContentText(text)
          .setSmallIcon(R.drawable.ic_launcher)
          .setContentIntent(pi)
-         .setAutoCancel(true);
+         .setAutoCancel(true)
+         .setCategory(Notification.CATEGORY_MESSAGE)      // 按消息类呈现,部分OEM据此放行横幅
+         .setPriority(Notification.PRIORITY_HIGH);        // <26主判据;部分OEM在26+仍参考
         nm.notify(ALERT_NOTIF_ID, b.build());
     }
 
