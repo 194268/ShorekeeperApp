@@ -30,7 +30,8 @@ import android.widget.Toast;
 public class MainActivity extends Activity {
 
     private static final String BRIDGE_URL = "http://100.102.28.66:7777";
-    private static final String TAILSCALE_PKG = "io.tailscale.ipn";
+    // 双发行版防御: 官方/Play = com.tailscale.ipn, F-Droid = io.tailscale.ipn
+    private static final String[] TS_PACKAGES = {"com.tailscale.ipn", "io.tailscale.ipn"};
     private static final int PROBE_TIMEOUT_MS = 3000;
 
     private WebView webView;
@@ -169,13 +170,15 @@ public class MainActivity extends Activity {
     }
 
     private void launchTailscale() {
-        Intent i = getPackageManager().getLaunchIntentForPackage(TAILSCALE_PKG);
-        if (i != null) {
-            startActivity(i);
-            Toast.makeText(this, "连接后回到守岸人，点「重新检测」", Toast.LENGTH_LONG).show();
-        } else {
-            Toast.makeText(this, "未检测到 Tailscale，请先安装", Toast.LENGTH_LONG).show();
+        for (String pkg : TS_PACKAGES) {
+            Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
+            if (i != null) {
+                startActivity(i);
+                Toast.makeText(this, "连接后回到守岸人，点「重新检测」", Toast.LENGTH_LONG).show();
+                return;
+            }
         }
+        Toast.makeText(this, "未检测到 Tailscale，请先安装", Toast.LENGTH_LONG).show();
     }
 
     // ---------- 权限 ----------
