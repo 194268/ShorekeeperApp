@@ -9,3 +9,5 @@ captures/
 *.apk
 *.keystore
 !debug.keystore
+dist/
+
