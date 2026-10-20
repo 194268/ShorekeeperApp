@@ -10,8 +10,8 @@ android {
         applicationId "com.shorekeeper.app"
         minSdk 24
         targetSdk 34
-        versionCode 3
-        versionName "0.2.1"
+        versionCode 4
+        versionName "0.3.0"
     }
 
     buildTypes {
@@ -27,5 +27,6 @@ android {
 }
 
 // 零依赖设计 — 纯 android.app API，CI 最小攻击面
+// org.json 属 Android 平台内置,不算外部依赖
 dependencies {
 }

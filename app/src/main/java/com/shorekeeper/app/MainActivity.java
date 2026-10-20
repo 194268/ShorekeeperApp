@@ -23,9 +23,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * ShorekeeperApp M1/M2 - 状态机壳
+ * ShorekeeperApp M1/M2/M3 - 状态机壳
  * 探测桥可达 → WebView 海岸 / 不可达 → 引导页(拉起 Tailscale)
- * UI 纯代码构建 - 零依赖哲学,无 res/layout
+ * isForeground 标志供 KeepAliveService 判断是否抑制通知
  */
 public class MainActivity extends Activity {
 
@@ -33,6 +33,9 @@ public class MainActivity extends Activity {
     // 双发行版防御: 官方/Play = com.tailscale.ipn, F-Droid = io.tailscale.ipn
     private static final String[] TS_PACKAGES = {"com.tailscale.ipn", "io.tailscale.ipn"};
     private static final int PROBE_TIMEOUT_MS = 3000;
+
+    /** 前台抑制标志: 服务据此决定 chat-end 是否弹通知 */
+    public static volatile boolean isForeground = false;
 
     private WebView webView;
     private LinearLayout guidePage;
@@ -46,6 +49,18 @@ public class MainActivity extends Activity {
         requestNotifPermission();
         startService(new Intent(this, KeepAliveService.class));
         startProbe();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        isForeground = true;
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        isForeground = false;
     }
 
     // ---------- UI ----------

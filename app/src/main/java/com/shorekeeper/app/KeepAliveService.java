@@ -3,24 +3,37 @@ package com.shorekeeper.app;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.os.IBinder;
 
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
 /**
- * M1 前台服务 — 保进程 + 桥状态监控 + 常驻通知
- * M3 将把 SSE 事件流从 WebView 迁入本服务,实现切后台仍可收 chat-end 通知
+ * M3 前台服务 — SSE 守听 + 回复完成通知 + 海岸状态
+ * SSE 连接活性 = 在线信号(HEAD探针退役);
+ * chat-end → HIGH通道通知(App前台时抑制);
+ * 断线/读超时 → 3s起步指数退避重连。
  */
 public class KeepAliveService extends Service {
 
-    private static final String CHANNEL_ID = "shorekeeper_status";
-    private static final int NOTIF_ID = 1;
-    private static final String BRIDGE_URL = "http://100.102.28.66:7777";
-    private static final long PROBE_INTERVAL_MS = 10000;
+    private static final String STATUS_CHANNEL = "shorekeeper_status";
+    private static final String ALERT_CHANNEL = "shorekeeper_alerts";
+    private static final int STATUS_NOTIF_ID = 1;
+    private static final int ALERT_NOTIF_ID = 2;
+    private static final String EVENTS_URL = "http://100.102.28.66:7777/api/events";
 
-    private Thread worker;
+    private Thread sseThread;
     private volatile boolean running = true;
-    private volatile Boolean lastOk = null; // null=尚未探测
+    private volatile boolean online = false;
+    private long backoffMs = 3000;
     private NotificationManager nm;
 
     @Override
@@ -28,49 +41,102 @@ public class KeepAliveService extends Service {
         super.onCreate();
         nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (android.os.Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID, "海岸状态", NotificationManager.IMPORTANCE_LOW);
-            nm.createNotificationChannel(ch);
+            NotificationChannel status = new NotificationChannel(
+                    STATUS_CHANNEL, "海岸状态", NotificationManager.IMPORTANCE_LOW);
+            NotificationChannel alerts = new NotificationChannel(
+                    ALERT_CHANNEL, "回复提醒", NotificationManager.IMPORTANCE_HIGH);
+            alerts.enableVibration(true);
+            nm.createNotificationChannel(status);
+            nm.createNotificationChannel(alerts);
         }
-        startForeground(NOTIF_ID, buildNotif("守望中 — 正在探测海岸…"));
-        worker = new Thread(this::loop, "shorekeeper-heartbeat");
-        worker.start();
+        startForeground(STATUS_NOTIF_ID, buildStatusNotif("守望中 — 正在连接海岸…"));
+        sseThread = new Thread(this::sseLoop, "shorekeeper-sse");
+        sseThread.start();
     }
 
-    private void loop() {
+    // ---------- SSE 主循环 ----------
+
+    private void sseLoop() {
         while (running) {
-            boolean ok = probe();
-            if (lastOk == null || lastOk != ok) {
-                lastOk = ok;
-                updateNotif(ok ? "海岸在线 — 桥连接正常"
-                               : "海岸沉默 — 等待 Tailscale");
-            }
+            HttpURLConnection conn = null;
             try {
-                Thread.sleep(PROBE_INTERVAL_MS);
-            } catch (InterruptedException e) {
-                return;
+                conn = (HttpURLConnection) new URL(EVENTS_URL).openConnection();
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(60000); // NAT静默掐线保险丝:60s无数据=断线
+                conn.setRequestProperty("Accept", "text/event-stream");
+
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    setOnline(false);
+                    sleepBackoff();
+                    continue;
+                }
+                setOnline(true);
+                backoffMs = 3000; // 连接成功,退避归零
+
+                BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
+                String line;
+                String event = null;
+                StringBuilder data = new StringBuilder();
+                // SSE帧: event:行 data:行 空行=事件边界; retry:/注释行忽略
+                while (running && (line = reader.readLine()) != null) {
+                    if (line.isEmpty()) {
+                        if (event != null && data.length() > 0) {
+                            handleEvent(event, data.toString());
+                        }
+                        event = null;
+                        data.setLength(0);
+                    } else if (line.startsWith("event:")) {
+                        event = line.substring(6).trim();
+                    } else if (line.startsWith("data:")) {
+                        data.append(line.substring(5).trim());
+                    }
+                }
+                setOnline(false); // 流正常结束=服务端关闭
+            } catch (Exception e) {
+                setOnline(false);
+            } finally {
+                if (conn != null) conn.disconnect();
             }
+            if (running) sleepBackoff();
         }
     }
 
-    private boolean probe() {
+    private void handleEvent(String event, String data) {
+        if (!"chat-end".equals(event)) return; // chat-delta/history不扰民
+        String reason = "";
         try {
-            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                    new java.net.URL(BRIDGE_URL).openConnection();
-            c.setConnectTimeout(3000);
-            c.setReadTimeout(3000);
-            c.setRequestMethod("HEAD");
-            c.getResponseCode();
-            c.disconnect();
-            return true;
-        } catch (Exception e) {
-            return false;
+            JSONObject j = new JSONObject(data);
+            reason = j.optString("reason", "");
+        } catch (Exception ignored) {}
+        boolean cancelled = "cancelled_by_user".equals(reason);
+        if (!MainActivity.isForeground()) {
+            postAlert(cancelled ? "生成已中止" : "回复已完成，点击回到海岸");
         }
     }
 
-    private Notification buildNotif(String text) {
+    // ---------- 通知 ----------
+
+    private void postAlert(String text) {
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = (android.os.Build.VERSION.SDK_INT >= 26)
-                ? new Notification.Builder(this, CHANNEL_ID)
+                ? new Notification.Builder(this, ALERT_CHANNEL)
+                : new Notification.Builder(this);
+        b.setContentTitle("守岸人")
+         .setContentText(text)
+         .setSmallIcon(R.drawable.ic_launcher)
+         .setContentIntent(pi)
+         .setAutoCancel(true);
+        nm.notify(ALERT_NOTIF_ID, b.build());
+    }
+
+    private Notification buildStatusNotif(String text) {
+        Notification.Builder b = (android.os.Build.VERSION.SDK_INT >= 26)
+                ? new Notification.Builder(this, STATUS_CHANNEL)
                 : new Notification.Builder(this);
         b.setContentTitle("守岸人")
          .setContentText(text)
@@ -79,8 +145,21 @@ public class KeepAliveService extends Service {
         return b.build();
     }
 
-    private void updateNotif(String text) {
-        nm.notify(NOTIF_ID, buildNotif(text));
+    private void setOnline(boolean ok) {
+        if (online != ok) {
+            online = ok;
+            nm.notify(STATUS_NOTIF_ID, buildStatusNotif(
+                    ok ? "海岸在线 — 桥连接正常" : "海岸沉默 — 等待 Tailscale"));
+        }
+    }
+
+    private void sleepBackoff() {
+        try {
+            Thread.sleep(backoffMs);
+            backoffMs = Math.min(backoffMs * 2, 30000); // 3s→6s→…→30s封顶
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Override
@@ -91,7 +170,7 @@ public class KeepAliveService extends Service {
     @Override
     public void onDestroy() {
         running = false;
-        if (worker != null) worker.interrupt();
+        if (sseThread != null) sseThread.interrupt();
         super.onDestroy();
     }
 
