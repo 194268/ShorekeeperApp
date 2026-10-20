@@ -111,7 +111,7 @@ public class KeepAliveService extends Service {
             reason = j.optString("reason", "");
         } catch (Exception ignored) {}
         boolean cancelled = "cancelled_by_user".equals(reason);
-        if (!MainActivity.isForeground()) {
+        if (!MainActivity.isForeground) {
             postAlert(cancelled ? "生成已中止" : "回复已完成，点击回到海岸");
         }
     }
