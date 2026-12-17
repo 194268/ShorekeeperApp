@@ -1,0 +1,31 @@
+name: shorekeeper_app
+description: 守岸人 —— 多 Agent 移动端统一平台（DSH / ZCode / Antigravity）。
+publish_to: none
+version: 0.4.0+9
+
+environment:
+  sdk: ^3.14.3
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # 统一适配器层与协议包（workspace 内路径依赖）
+  shorekeeper_core:
+    path: ../packages/shorekeeper_core
+  dsh_client:
+    path: ../packages/dsh_client
+
+  # 凭据持久化（硬性要求：Keystore 加密 + 自动恢复）
+  flutter_secure_storage: ^11.2.0
+  shared_preferences: ^2.5.0
+
+  cupertino_icons: ^1.0.8
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

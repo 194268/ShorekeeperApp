@@ -1,0 +1,253 @@
+import 'package:flutter/material.dart';
+import 'package:shorekeeper_core/shorekeeper_core.dart';
+
+import '../../state/app_controller.dart';
+import '../../theme/glass.dart';
+import '../../theme/wave_backdrop.dart';
+import 'chat_page.dart';
+import 'settings_page.dart';
+
+/// 主页 —— 连接状态面板 + 统一会话列表（三平台合并，来源角标）。
+class HomePage extends StatefulWidget {
+  const HomePage({super.key, required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  AgentPlatform? _filter;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.refreshSessions();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final controller = widget.controller;
+    final all = controller.sessions;
+    final sessions = _filter == null
+        ? all
+        : all.where((s) => s.platform == _filter).toList();
+    return WaveBackdrop(
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        appBar: AppBar(
+          title: Text('守岸人', style: theme.textTheme.titleLarge),
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.refresh),
+              onPressed: controller.refreshSessions,
+            ),
+            IconButton(
+              icon: const Icon(Icons.settings_outlined),
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(
+                builder: (_) => SettingsPage(controller: controller),
+              )),
+            ),
+          ],
+        ),
+        body: SafeArea(
+          child: Column(
+            children: [
+              _ConnectionPanel(controller: controller),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                child: Row(
+                  children: [
+                    _filterChip(context, null, '全部'),
+                    const SizedBox(width: 8),
+                    _filterChip(context, AgentPlatform.dsh, 'DSH'),
+                    const SizedBox(width: 8),
+                    _filterChip(context, AgentPlatform.zcode, 'ZCode'),
+                    const SizedBox(width: 8),
+                    _filterChip(context, AgentPlatform.antigravity, 'AG'),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: controller.loadingSessions && sessions.isEmpty
+                    ? const Center(child: CircularProgressIndicator())
+                    : sessions.isEmpty
+                        ? _empty(context)
+                        : RefreshIndicator(
+                            onRefresh: controller.refreshSessions,
+                            child: ListView.separated(
+                              physics: const AlwaysScrollableScrollPhysics(),
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                              itemCount: sessions.length,
+                              separatorBuilder: (_, _) => const SizedBox(height: 10),
+                              itemBuilder: (context, i) => _sessionTile(context, sessions[i]),
+                            ),
+                          ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _filterChip(BuildContext context, AgentPlatform? p, String label) {
+    final theme = Theme.of(context);
+    final selected = _filter == p;
+    return FilterChip(
+      label: Text(label),
+      selected: selected,
+      onSelected: (_) => setState(() => _filter = p),
+      showCheckmark: false,
+      labelPadding: const EdgeInsets.symmetric(horizontal: 10),
+      visualDensity: VisualDensity.compact,
+      selectedColor: theme.oceanAccent.withValues(alpha: 0.25),
+      side: BorderSide(
+        color: selected
+            ? theme.oceanAccent
+            : theme.oceanInkSub.withValues(alpha: 0.3),
+      ),
+      labelStyle: TextStyle(
+        color: selected ? theme.oceanAccent : theme.oceanInkSub,
+        fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+      ),
+    );
+  }
+
+  Widget _empty(BuildContext context) {
+    final theme = Theme.of(context);
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.inbox_outlined, size: 48, color: theme.oceanInkSub),
+          const SizedBox(height: 12),
+          Text('暂无会话 —— 从 PC 端发起一次对话试试',
+              style: theme.textTheme.bodyMedium),
+        ],
+      ),
+    );
+  }
+
+  Widget _sessionTile(BuildContext context, AgentSessionSummary s) {
+    final theme = Theme.of(context);
+    return GlassCard(
+      onTap: () => Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => ChatPage(
+          controller: widget.controller,
+          session: s,
+        ),
+      )),
+      child: Row(
+        children: [
+          _platformBadge(context, s.platform),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  s.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  _relative(s.lastActiveAt),
+                  style: theme.textTheme.labelSmall,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (s.running)
+            StatusPill(state: 'connecting', label: '运行中')
+          else
+            Text('›', style: theme.textTheme.titleLarge?.copyWith(color: theme.oceanInkSub)),
+        ],
+      ),
+    );
+  }
+
+  Widget _platformBadge(BuildContext context, AgentPlatform p) {
+    final theme = Theme.of(context);
+    final color = theme.colorScheme.primary;
+    final icon = switch (p) {
+      AgentPlatform.dsh => Icons.sailing,
+      AgentPlatform.zcode => Icons.terminal,
+      AgentPlatform.antigravity => Icons.auto_awesome,
+    };
+    return Container(
+      width: 44,
+      height: 44,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: color.withValues(alpha: 0.14),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
+      ),
+      child: Icon(icon, color: color, size: 22),
+    );
+  }
+
+  String _relative(DateTime t) {
+    final d = DateTime.now().difference(t);
+    if (d.inMinutes < 1) return '刚刚';
+    if (d.inMinutes < 60) return '${d.inMinutes} 分钟前';
+    if (d.inHours < 24) return '${d.inHours} 小时前';
+    return '${d.inDays} 天前';
+  }
+}
+
+/// 连接状态面板 —— 各平台一行，波浪脉冲指示。
+class _ConnectionPanel extends StatelessWidget {
+  const _ConnectionPanel({required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: GlassCard(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: AnimatedBuilder(
+          animation: controller.dsh,
+          builder: (context, _) {
+            final s = controller.dsh.status.value;
+            return Row(
+              children: [
+                Icon(Icons.sailing, size: 18, color: theme.oceanAccent),
+                const SizedBox(width: 8),
+                Text('DSH', style: theme.textTheme.titleMedium),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    s.detail ?? '',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall,
+                  ),
+                ),
+                StatusPill(state: _stateOf(s)),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  String _stateOf(AdapterStatus s) {
+    if (s.auth == AuthState.authenticated && s.link == LinkState.connected) {
+      return 'connected';
+    }
+    if (s.link == LinkState.connecting || s.link == LinkState.reconnecting) {
+      return 'connecting';
+    }
+    return 'disconnected';
+  }
+}

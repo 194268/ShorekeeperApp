@@ -1,3 +1,4 @@
+# Android / Gradle（legacy shell）
 *.iml
 .gradle/
 local.properties
@@ -6,8 +7,29 @@ build/
 captures/
 .externalNativeBuild/
 .cxx/
-*.apk
 *.keystore
 !debug.keystore
-dist/
 
+# Flutter / Dart
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+pubspec.lock
+.flutter-plugins
+.flutter-plugins-dependencies
+.metadata
+
+# 产物目录
+dist/
+*.apk
+app/build/
+
+# 密钥（绝不入库）
+key.properties
+*.jks
+android/key.properties
+
+# IDE / 系统
+.vscode/
+*.log

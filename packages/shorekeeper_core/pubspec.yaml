@@ -1,0 +1,16 @@
+name: shorekeeper_core
+description: ShorekeeperApp 统一适配器层 —— AgentAdapter 接口、统一事件流、凭据保险库抽象。
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.9.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0

@@ -1,0 +1,555 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:shorekeeper_core/shorekeeper_core.dart';
+import 'package:dsh_client/dsh_client.dart';
+
+/// DSH 适配器 —— dsh_client 协议包到统一事件流的投影。
+///
+/// 事件来源三路：
+/// ① `$events` 流：ready/emit/waterfall（审批走 waterfall，`$events/result` 应答）
+/// ② `session/follow` 流：snapshot 开场 + event 帧（assistant/message 等）
+/// ③ `session/control` 流：控制基线（权限/队列，未知形状先记录不崩溃）
+class DshAdapter extends ChangeNotifier implements AgentAdapter {
+  DshAdapter();
+
+  final _statusN = ValueNotifier<AdapterStatus>(const AdapterStatus());
+  final _eventsController = StreamController<AgentEvent>.broadcast();
+  final _logLines = <String>[];
+
+  DshClient? _client;
+  CredentialVault? _vault;
+  AdapterLog? _log;
+  Timer? _reconnectTimer;
+  int _backoffMs = 500;
+  bool _disposed = false;
+  bool _userDisconnected = false;
+
+  String? _baseUrl;
+  String? _deviceId;
+  final Map<String, StreamSubscription<Object?>> _followSubs = {};
+
+  static const _namespacePrefix = 'dsh';
+
+  @override
+  AgentPlatform get platform => AgentPlatform.dsh;
+
+  @override
+  ValueListenable<AdapterStatus> get status => _statusN;
+
+  @override
+  Stream<AgentEvent> get events => _eventsController.stream;
+
+  bool get hasDevice => _baseUrl != null;
+
+  // ---- 基础设施 ----
+
+  void _logLine(String m) {
+    _logLines.add('${DateTime.now().toIso8601String()} $m');
+    if (_logLines.length > 500) _logLines.removeRange(0, 100);
+    _log?.line('dsh', m);
+  }
+
+  void _setStatus(AdapterStatus s) {
+    _statusN.value = s;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> init(CredentialVault vault, AdapterLog log) async {
+    _vault = vault;
+    _log = log;
+    _logLine('adapter init');
+  }
+
+  // ---- 认证 ----
+
+  @override
+  Future<AuthResult> loginFromUrl(Uri url, {String? label}) async {
+    final vault = _vault;
+    if (vault == null) return const AuthResult(false, error: 'adapter not initialized');
+    final launch = DshLaunchUrl.tryParse(url.toString());
+    if (launch == null) {
+      return const AuthResult(false, error: '不是有效的 DSH 启动 URL（需要 ?token= 参数）');
+    }
+    _setStatus(const AdapterStatus(auth: AuthState.authenticating, link: LinkState.connecting,
+        detail: '正在用 token 登录…'));
+    try {
+      final client = _client ??= DshClient(
+          config: DshClientConfig(baseUrl: launch.base));
+      await client.login(launch);
+      await client.connectStreams();
+      final ok = await client.probe();
+      if (!ok) throw Exception('session/list probe failed');
+      _baseUrl = launch.base.toString().replaceFirst(RegExp(r'/+$'), '');
+      _deviceId = _deviceId ?? 'dsh-primary';
+      await _persistCredentials();
+      _wireEventStreams();
+      _backoffMs = 500;
+      _setStatus(AdapterStatus(
+        auth: AuthState.authenticated,
+        link: LinkState.connected,
+        lastConnectedAt: DateTime.now(),
+        detail: '已连接 ${launch.authority}',
+      ));
+      return AuthResult(true,
+          device: PairedDevice(
+            id: _deviceId!,
+            platform: platform,
+            label: label ?? launch.authority,
+            addedAt: DateTime.now(),
+            lastConnectedAt: DateTime.now(),
+          ));
+    } catch (e) {
+      _logLine('login failed: $e');
+      _setStatus(AdapterStatus(
+          auth: AuthState.failed, link: LinkState.disconnected, detail: '$e'));
+      return AuthResult(false, error: e.toString());
+    }
+  }
+
+  @override
+  Future<AuthResult> completeExternalLogin(Map<String, String> callbackParams) async =>
+      const AuthResult(false, error: 'DSH 不使用外部浏览器登录');
+
+  Future<void> _persistCredentials() async {
+    final vault = _vault;
+    final client = _client;
+    if (vault == null || client == null || !client.hasAuth) return;
+    await vault.writeSecret('$_namespacePrefix/$_deviceId', 'baseUrl', _baseUrl!);
+    await vault.writeSecret('$_namespacePrefix/$_deviceId', 'cookieName', client.auth!.cookieName);
+    await vault.writeSecret('$_namespacePrefix/$_deviceId', 'cookieValue', client.auth!.cookieValue);
+  }
+
+  @override
+  Future<void> restoreOnBoot() async {
+    final vault = _vault;
+    if (vault == null) return;
+    final namespaces = await vault.namespaces();
+    final dshNs = namespaces.where((n) => n.startsWith('$_namespacePrefix/')).toList();
+    if (dshNs.isEmpty) {
+      _logLine('restore: no stored credentials');
+      return;
+    }
+    _deviceId = dshNs.first.split('/').last;
+    final baseUrl = await vault.readSecret(dshNs.first, 'baseUrl');
+    final cookieName = await vault.readSecret(dshNs.first, 'cookieName');
+    final cookieValue = await vault.readSecret(dshNs.first, 'cookieValue');
+    if (baseUrl == null || cookieName == null || cookieValue == null) {
+      _setStatus(const AdapterStatus(auth: AuthState.failed, detail: '凭据不完整，请重新登录'));
+      return;
+    }
+    _baseUrl = baseUrl;
+    _setStatus(const AdapterStatus(auth: AuthState.authenticating, link: LinkState.connecting,
+        detail: '正在静默恢复登录态…'));
+    try {
+      final client = _client ??= DshClient(config: DshClientConfig(baseUrl: Uri.parse(baseUrl)));
+      client.attachCookie(DshAuthSession(cookieName: cookieName, cookieValue: cookieValue));
+      await client.connectStreams();
+      final ok = await client.probe();
+      if (!ok) {
+        // cookie 可能过期（30 天）或引擎换代 —— 引导重新登录
+        _setStatus(const AdapterStatus(auth: AuthState.expired, link: LinkState.disconnected,
+            detail: '登录态已失效，请重新粘贴启动 URL'));
+        return;
+      }
+      _wireEventStreams();
+      _setStatus(AdapterStatus(
+        auth: AuthState.authenticated,
+        link: LinkState.connected,
+        lastConnectedAt: DateTime.now(),
+        detail: '已恢复连接',
+      ));
+    } catch (e) {
+      _logLine('restore failed: $e');
+      _setStatus(AdapterStatus(
+          auth: AuthState.failed, link: LinkState.disconnected, detail: '$e'));
+    }
+  }
+
+  /// 把 mux 帧路由进统一事件流（登录/恢复后调用一次）。
+  void _wireEventStreams() {
+    final client = _client;
+    if (client == null) return;
+    client.events.listen((frame) {
+      if (_disposed) return;
+      try {
+        _onEventFrame(frame);
+      } catch (e) {
+        _logLine('event frame parse error: $e');
+      }
+    }, onError: (Object e) {
+      _logLine('events stream error: $e');
+      _scheduleReconnect();
+    });
+    client.mux.frames.listen((f) {
+      if (f.type == 'socket-closed') {
+        _logLine('mux socket closed');
+        _scheduleReconnect();
+      }
+    });
+  }
+
+  /// waterfall / emit → 统一事件。
+  void _onEventFrame(DshEventFrame frame) {
+    switch (frame.type) {
+      case 'waterfall':
+        final event = frame.event ?? '';
+        final requestId = frame.eventId ?? '';
+        if (event.contains('approval')) {
+          final req = frame.request ?? const {};
+          final (title, body, risk) = _approvalTextOf(req);
+          _eventsController.add(ApprovalRequestEvent(
+            _currentSessionId ?? '',
+            requestId: requestId,
+            title: title,
+            body: body,
+            risk: risk,
+            options: const [
+              ApprovalOption(optionId: 'allow', label: '允许', kind: ApprovalKind.allowOnce),
+              ApprovalOption(optionId: 'always', label: '始终允许', kind: ApprovalKind.allowAlways),
+              ApprovalOption(optionId: 'deny', label: '拒绝', kind: ApprovalKind.deny),
+            ],
+          ));
+        } else if (event.contains('question')) {
+          _eventsController.add(QuestionRequestEvent(
+            _currentSessionId ?? '',
+            requestId: frame.eventId ?? '',
+            prompt: _stringify(frame.request),
+          ));
+        } else {
+          _logLine('unknown waterfall event: $event');
+        }
+      case 'cancel':
+        _logLine('waterfall cancelled: ${frame.eventId}');
+      case 'emit':
+        final event = frame.event ?? '';
+        if (event.startsWith('api-session/')) {
+          _onSessionListEvent(event, frame.args);
+        } else {
+          _logLine('emit ${frame.event}');
+        }
+      default:
+        _logLine('unknown event frame type: ${frame.type}');
+    }
+  }
+
+  String? _currentSessionId;
+
+  (String, String, ApprovalRisk) _approvalTextOf(Map<String, dynamic> req) {
+    // 防御式解析：approval/request 的精确载荷形状留待实测补全
+    final call = req['call'];
+    String title = '工具调用请求';
+    String body = _stringify(req.isEmpty ? call : req);
+    ApprovalRisk risk = ApprovalRisk.medium;
+    if (call is Map<String, dynamic>) {
+      final name = call['name']?.toString();
+      if (name != null && name.isNotEmpty) {
+        title = '调用 $name';
+        risk = _riskOf(name);
+        final args = call['arguments'];
+        if (args != null) body = _stringify(args);
+      }
+    }
+    return (title, body, risk);
+  }
+
+  ApprovalRisk _riskOf(String toolName) {
+    final n = toolName.toLowerCase();
+    if (n.contains('bash') || n.contains('pwsh') || n.contains('exec') || n.contains('terminal')) {
+      return ApprovalRisk.high;
+    }
+    if (n.contains('file') || n.contains('write') || n.contains('edit') || n.contains('fs')) {
+      return ApprovalRisk.medium;
+    }
+    return ApprovalRisk.low;
+  }
+
+  String _stringify(Object? o) {
+    try {
+      final s = const JsonEncoder.withIndent('  ').convert(o);
+      return s.length > 600 ? '${s.substring(0, 600)}…' : s;
+    } catch (_) {
+      return o?.toString() ?? '';
+    }
+  }
+
+  void _onSessionListEvent(String event, List<Object?>? args) {
+    if (args == null || args.isEmpty) return;
+    final row = args.first;
+    if (row is! Map<String, dynamic>) return;
+    final sessionId = row['sessionId']?.toString() ?? '';
+    final title = DshSessionRow(row).title;
+    final running = row['running'] == true;
+    final status = running ? SessionStatus.running : SessionStatus.unknown;
+    _eventsController.add(SessionStateEvent(sessionId,
+        status: status, title: title, lastActiveAt: DateTime.now()));
+    _logLine('$event $sessionId running=$running');
+  }
+
+  // ---- 重连 ----
+
+  void _scheduleReconnect() {
+    if (_disposed || _userDisconnected || _client == null) return;
+    _setStatus(_statusN.value.copyWith(
+      link: LinkState.reconnecting,
+      detail: '重连中（退避 ${_backoffMs}ms）',
+    ));
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(Duration(milliseconds: _backoffMs), () async {
+      _backoffMs = (_backoffMs * 2).clamp(500, 10000);
+      try {
+        await _client?.mux.reconnect();
+        await _client?.connectStreams();
+        final ok = await _client?.probe() ?? false;
+        if (ok) {
+          _backoffMs = 500;
+          _setStatus(AdapterStatus(
+            auth: AuthState.authenticated,
+            link: LinkState.connected,
+            lastConnectedAt: DateTime.now(),
+            detail: '已重连',
+          ));
+        } else {
+          _scheduleReconnect();
+        }
+      } catch (e) {
+        _logLine('reconnect failed: $e');
+        _scheduleReconnect();
+      }
+    });
+  }
+
+  @override
+  Future<void> disconnect() async {
+    _userDisconnected = true;
+    _reconnectTimer?.cancel();
+    for (final s in _followSubs.values) {
+      await s.cancel();
+    }
+    _followSubs.clear();
+    await _client?.mux.dispose();
+    _setStatus(_statusN.value.copyWith(link: LinkState.disconnected, detail: '已断开'));
+  }
+
+  // ---- 会话 ----
+
+  @override
+  Future<List<AgentSessionSummary>> listSessions() async {
+    final client = _client;
+    if (client == null || !client.hasAuth) return const [];
+    final rows = await client.listSessions();
+    return [
+      for (final r in rows)
+        if (!r.blank)
+          AgentSessionSummary(
+            platform: platform,
+            sessionId: r.sessionId,
+            title: r.title ?? '(未命名会话)',
+            subtitle: r.cwd,
+            status: r.running ? SessionStatus.running : SessionStatus.unknown,
+            lastActiveAt: r.updatedAt ?? DateTime.now(),
+            running: r.running,
+          ),
+    ];
+  }
+
+  @override
+  Future<void> openSession(String sessionId) async {
+    final client = _client;
+    if (client == null) return;
+    _currentSessionId = sessionId;
+    await _followSubs[sessionId]?.cancel();
+    _followSubs[sessionId] = client.followSession(sessionId).listen((value) {
+      _onFollowValue(sessionId, value);
+    }, onError: (Object e) => _logLine('follow error: $e'));
+    _followSubs['$sessionId#control'] = client.followControl(sessionId).listen((value) {
+      _logLine('control frame: ${_stringify(value).substring(0, 200)}');
+    }, onError: (Object e) => _logLine('control error: $e'));
+  }
+
+  /// follow 帧投影：snapshot 开场 + event 帧。
+  void _onFollowValue(String sessionId, Object? value) {
+    if (value is! Map<String, dynamic>) return;
+    final type = value['type'];
+    if (type == 'snapshot') {
+      final cursor = value['cursor'];
+      _logLine('follow snapshot cursor=$cursor');
+      _eventsController.add(SessionStateEvent(sessionId, status: SessionStatus.unknown));
+    } else if (type == 'event') {
+      final ev = value['event'];
+      if (ev is! Map<String, dynamic>) return;
+      _onSessionLogEvent(sessionId, ev);
+    }
+  }
+
+  void _onSessionLogEvent(String sessionId, Map<String, dynamic> ev) {
+    final evType = ev['type']?.toString() ?? '';
+    final data = ev['data'];
+    switch (evType) {
+      case 'assistant/message':
+        final msg = data is Map<String, dynamic> ? data['message'] : null;
+        final text = _textOfMessageBlocks(msg);
+        if (text.isNotEmpty) {
+          _eventsController.add(TextDelta(sessionId, text));
+        }
+      case 'user/message':
+        _eventsController.add(SessionStateEvent(sessionId, status: SessionStatus.running));
+      case 'session/end-seed':
+      case 'session/start':
+        break; // 元事件不外发
+      default:
+        _logLine('session event $evType');
+    }
+  }
+
+  String _textOfMessageBlocks(Object? msg) {
+    if (msg is! Map<String, dynamic>) return '';
+    final blocks = msg['content'];
+    if (blocks is! List) return '';
+    final buf = StringBuffer();
+    for (final b in blocks) {
+      if (b is Map<String, dynamic> && b['type'] == 'text') {
+        buf.write(b['text']?.toString() ?? '');
+      }
+    }
+    return buf.toString();
+  }
+
+  @override
+  Future<void> closeSession(String sessionId) async {
+    await _followSubs.remove(sessionId)?.cancel();
+    await _followSubs.remove('$sessionId#control')?.cancel();
+  }
+
+  @override
+  Future<List<AgentTurn>> history(String sessionId, {int limit = 100}) async {
+    final client = _client;
+    if (client == null) return const [];
+    final rows = await client.listSessions();
+    final asOf = rows.where((r) => r.sessionId == sessionId).firstOrNull?.asOfSeq;
+    final turns = await client.historyPage(sessionId,
+        throughSeq: asOf ?? 0, maxMessages: limit);
+    return [
+      for (final t in turns) ...[
+        if (t.prompt.isNotEmpty)
+          AgentTurn(role: 'user', text: t.prompt),
+        if (t.response.isNotEmpty)
+          AgentTurn(
+            role: 'assistant',
+            text: t.response,
+            toolCalls: [
+              for (final n in t.toolNames) AgentToolCall(callId: '', toolName: n),
+            ],
+          ),
+      ],
+    ];
+  }
+
+  @override
+  Future<void> sendMessage(String sessionId, String text,
+      {List<PendingAttachment>? attachments}) async {
+    final client = _client;
+    if (client == null) throw StateError('not connected');
+    await client.prompt(sessionId, text);
+  }
+
+  @override
+  Future<void> queueMessage(String sessionId, String text) =>
+      sendMessage(sessionId, text); // DSH queue/steer 都走 session/prompt
+
+  @override
+  Future<void> interrupt(String sessionId) async {
+    final client = _client;
+    if (client == null) return;
+    await client.cancel(sessionId);
+  }
+
+  @override
+  Future<void> respondApproval(String requestId, ApprovalOption decision) async {
+    final client = _client;
+    if (client == null) return;
+    final outcome = switch (decision.kind) {
+      ApprovalKind.deny => DshEventOutcome.rejected,
+      _ => DshEventOutcome.result,
+    };
+    await client.resolveEvent(requestId, outcome,
+        result: decision.optionId == 'always' ? {'policy': 'always'} : null);
+  }
+
+  @override
+  Future<void> answerQuestion(String requestId, String text) async {
+    final client = _client;
+    if (client == null) return;
+    await client.answerQuestion(requestId, text);
+  }
+
+  @override
+  Future<void> switchModel(String sessionId,
+      {String? provider, String? model, String? thought}) async {
+    _logLine('switchModel not yet wired (provider=$provider model=$model)');
+  }
+
+  // ---- 设备 ----
+
+  @override
+  Future<List<PairedDevice>> listDevices() async {
+    final vault = _vault;
+    if (vault == null || !hasDevice) return const [];
+    return [
+      PairedDevice(
+        id: _deviceId!,
+        platform: platform,
+        label: _baseUrl?.replaceFirst(RegExp(r'^https?://'), '') ?? 'DSH',
+        addedAt: DateTime.now(),
+        lastConnectedAt: _statusN.value.lastConnectedAt,
+        credentialInvalid:
+            _statusN.value.auth == AuthState.expired,
+      ),
+    ];
+  }
+
+  @override
+  Future<void> renameDevice(String deviceId, String label) async {}
+
+  @override
+  Future<void> switchDevice(String deviceId) async {}
+
+  @override
+  Future<void> forgetDevice(String deviceId) async {
+    await _vault?.deleteNamespace('$_namespacePrefix/$deviceId');
+    _baseUrl = null;
+    _deviceId = null;
+    _setStatus(const AdapterStatus(auth: AuthState.unauthenticated, link: LinkState.disconnected));
+  }
+
+  @override
+  Future<void> logout({bool wipeCredentials = true}) async {
+    if (wipeCredentials && _deviceId != null) {
+      await forgetDevice(_deviceId!);
+    }
+    await disconnect();
+    _userDisconnected = false;
+  }
+
+  List<String> debugLog() => List.unmodifiable(_logLines);
+
+  @override
+  Future<void> dispose() async {
+    _disposed = true;
+    _reconnectTimer?.cancel();
+    for (final s in _followSubs.values) {
+      await s.cancel();
+    }
+    _followSubs.clear();
+    await _client?.dispose();
+    _statusN.dispose();
+    await _eventsController.close();
+    super.dispose();
+  }
+}
+
+extension _FirstOrNull<T> on Iterable<T> {
+  T? get firstOrNull => isEmpty ? null : first;
+}

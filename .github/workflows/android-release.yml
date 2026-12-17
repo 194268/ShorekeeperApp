@@ -1,0 +1,129 @@
+# ShorekeeperApp — Android Release 构建流水线（Phase 4 硬性交付物）
+# 工具链：JDK 17 (Temurin) + Flutter 3.50.3 (Dart 3.14.3) + runner 预装 Android SDK
+# 产物：arm64-v8a release APK；无 keystore secrets 时降级 debug 签名并在日志明示"仅供测试"
+# 签名模式参考 dsh-Go release-apk.yml（base64 secrets → key.properties → if:always 清理）
+
+name: Android Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_name:
+        description: 'versionName（默认取 app/pubspec.yaml 的 version 前段）'
+        required: false
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: write   # v* 标签触发时向 GitHub Release 附加 APK
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter 3.50.3
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.3
+          channel: stable
+          cache: true
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', 'app/pubspec.lock') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Resolve versionName / versionCode
+        id: ver
+        run: |
+          NAME="${{ inputs.build_name }}"
+          if [ -z "$NAME" ]; then
+            NAME=$(grep -E '^version:' app/pubspec.yaml | sed -E 's/version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*$/\1/')
+          fi
+          CODE=$(( $(date +%s) / 60 ))
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "versionName=$NAME versionCode=$CODE"
+
+      - name: flutter pub get
+        working-directory: app
+        run: flutter pub get
+
+      # ---- 签名：有 keystore secrets 用 release 签名，否则 debug 签名并明示 ----
+      - name: Decode release keystore (if configured)
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            {
+              echo "storeFile=$RUNNER_TEMP/release.jks"
+              echo "storePassword=$ANDROID_STORE_PASSWORD"
+              echo "keyAlias=$ANDROID_KEY_ALIAS"
+              echo "keyPassword=$ANDROID_KEY_PASSWORD"
+            } > app/android/key.properties
+            echo "signed=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=debug" >> "$GITHUB_OUTPUT"
+            echo "::warning::未配置发布签名（ANDROID_KEYSTORE_BASE64 等 secrets 缺失），产物使用 debug 签名——仅供测试，请勿分发。"
+          fi
+
+      - name: Build arm64 release APK
+        working-directory: app
+        run: |
+          flutter build apk --release --target-platform android-arm64 \
+            --build-name "${{ steps.ver.outputs.name }}" --build-number "${{ steps.ver.outputs.code }}"
+
+      - name: Verify APK
+        run: |
+          APK="app/build/app/outputs/flutter-apk/app-release.apk"
+          [ -f "$APK" ] || { echo "::error::APK 产物缺失"; exit 1; }
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          "${BT}aapt2" dump badging "$APK" | head -3 || true
+
+      - name: Collect artifact
+        run: |
+          mkdir -p dist
+          cp app/build/app/outputs/flutter-apk/app-release.apk \
+             "dist/shorekeeper-${{ steps.ver.outputs.name }}-arm64.apk"
+          sha256sum dist/shorekeeper-*.apk | tee dist/SHA256SUMS.txt
+
+      - name: Upload artifact (30 天)
+        uses: actions/upload-artifact@v4
+        with:
+          name: shorekeeper-apk-${{ steps.ver.outputs.name }}
+          path: |
+            dist/shorekeeper-*.apk
+            dist/SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release (v* 标签触发时)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/shorekeeper-*.apk
+            dist/SHA256SUMS.txt
+
+      - name: Cleanup keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks" app/android/key.properties
