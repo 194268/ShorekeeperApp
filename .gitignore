@@ -33,3 +33,4 @@ android/key.properties
 # IDE / 系统
 .vscode/
 *.log
+need/
