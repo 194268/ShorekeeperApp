@@ -19,6 +19,8 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   AgentPlatform? _filter;
+  String _query = '';
+  final _searchCtrl = TextEditingController();
 
   @override
   void initState() {
@@ -27,10 +29,24 @@ class _HomePageState extends State<HomePage> {
   }
 
   @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final controller = widget.controller;
-    final all = controller.sessions;
+    var all = controller.sessions;
+    if (_query.isNotEmpty) {
+      final q = _query.toLowerCase();
+      all = all
+          .where((s) =>
+              s.title.toLowerCase().contains(q) ||
+              (s.subtitle ?? '').toLowerCase().contains(q))
+          .toList();
+    }
     final sessions = _filter == null
         ? all
         : all.where((s) => s.platform == _filter).toList();
@@ -56,6 +72,27 @@ class _HomePageState extends State<HomePage> {
           child: Column(
             children: [
               _ConnectionPanel(controller: controller),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+                child: TextField(
+                  controller: _searchCtrl,
+                  onChanged: (v) => setState(() => _query = v.trim()),
+                  decoration: InputDecoration(
+                    hintText: '搜索会话…',
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    isDense: true,
+                    suffixIcon: _query.isEmpty
+                        ? null
+                        : IconButton(
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() => _query = '');
+                            },
+                          ),
+                  ),
+                ),
+              ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
                 child: Row(
@@ -165,6 +202,12 @@ class _HomePageState extends State<HomePage> {
           const SizedBox(width: 8),
           if (s.running)
             StatusPill(state: 'connecting', label: '运行中')
+          else if (s.status == SessionStatus.waitingApproval)
+            StatusPill(state: 'reconnecting', label: '待审批')
+          else if (s.status == SessionStatus.completed)
+            Text('完成', style: theme.textTheme.labelSmall?.copyWith(color: theme.oceanInkSub))
+          else if (s.status == SessionStatus.error)
+            Text('出错', style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.error))
           else
             Text('›', style: theme.textTheme.titleLarge?.copyWith(color: theme.oceanInkSub)),
         ],
@@ -253,6 +296,31 @@ class _ConnectionPanel extends StatelessWidget {
                           ),
                         ),
                         StatusPill(state: _stateOf(adapter.status.value)),
+                        // 断线行可点 → 立即重连/重试
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: _stateOf(adapter.status.value) == 'disconnected'
+                              ? '重连'
+                              : '刷新',
+                          icon: Icon(
+                            _stateOf(adapter.status.value) == 'disconnected'
+                                ? Icons.refresh
+                                : Icons.circle_outlined,
+                            size: 16,
+                            color: theme.oceanInkSub,
+                          ),
+                          onPressed: () async {
+                            switch (adapter.platform) {
+                              case AgentPlatform.dsh:
+                                await controller.dsh.restoreOnBoot();
+                              case AgentPlatform.zcode:
+                                await controller.zcode.restoreOnBoot();
+                              case AgentPlatform.antigravity:
+                                await controller.antigravity.restoreOnBoot();
+                            }
+                            controller.refreshSessions();
+                          },
+                        ),
                       ],
                     ),
                   ),
