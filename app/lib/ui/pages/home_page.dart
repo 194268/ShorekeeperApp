@@ -201,7 +201,7 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-/// 连接状态面板 —— 各平台一行，波浪脉冲指示。
+/// 连接状态面板 —— 三平台各行，波浪脉冲指示。
 class _ConnectionPanel extends StatelessWidget {
   const _ConnectionPanel({required this.controller});
 
@@ -213,26 +213,49 @@ class _ConnectionPanel extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
       child: GlassCard(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
         child: AnimatedBuilder(
-          animation: controller.dsh,
+          animation: Listenable.merge([
+            controller.dsh,
+            controller.zcode,
+            controller.antigravity,
+          ]),
           builder: (context, _) {
-            final s = controller.dsh.status.value;
-            return Row(
+            final rows = <(IconData, AgentAdapter)>[
+              (Icons.sailing, controller.dsh),
+              (Icons.terminal, controller.zcode),
+              (Icons.auto_awesome, controller.antigravity),
+            ];
+            return Column(
               children: [
-                Icon(Icons.sailing, size: 18, color: theme.oceanAccent),
-                const SizedBox(width: 8),
-                Text('DSH', style: theme.textTheme.titleMedium),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    s.detail ?? '',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.labelSmall,
+                for (final (icon, adapter) in rows)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: [
+                        Icon(icon, size: 16, color: theme.oceanAccent),
+                        const SizedBox(width: 8),
+                        Text(
+                          switch (adapter.platform) {
+                            AgentPlatform.dsh => 'DSH',
+                            AgentPlatform.zcode => 'ZCode',
+                            AgentPlatform.antigravity => 'AG',
+                          },
+                          style: theme.textTheme.titleSmall,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            adapter.status.value.detail ?? '',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall,
+                          ),
+                        ),
+                        StatusPill(state: _stateOf(adapter.status.value)),
+                      ],
+                    ),
                   ),
-                ),
-                StatusPill(state: _stateOf(s)),
               ],
             );
           },

@@ -4,7 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
 
+import '../adapters/antigravity_adapter.dart';
 import '../adapters/dsh_adapter.dart';
+import '../adapters/zcode_adapter.dart';
 import '../guard/guard_controller.dart';
 import '../vault/secure_vault.dart';
 
@@ -16,6 +18,8 @@ class AppController extends ChangeNotifier {
   late final DeviceMetaStore deviceMeta;
   final AdapterRegistry registry = AdapterRegistry();
   final DshAdapter dsh = DshAdapter();
+  final ZcodeAdapter zcode = ZcodeAdapter();
+  final AntigravityAdapter antigravity = AntigravityAdapter();
   final GuardController guard = GuardController();
 
   List<PairedDevice> _devices = [];
@@ -43,6 +47,10 @@ class AppController extends ChangeNotifier {
     _bridgeUrlOverride = prefs.getString('guard.bridgeUrlOverride');
     await dsh.init(vault, ConsoleAdapterLog());
     registry.register(dsh);
+    await zcode.init(vault, ConsoleAdapterLog());
+    registry.register(zcode);
+    await antigravity.init(vault, ConsoleAdapterLog());
+    registry.register(antigravity);
     _eventSub = registry.events.listen((e) {
       if (e is ApprovalRequestEvent) {
         _snackbar = '审批请求：${e.title}';
@@ -57,6 +65,8 @@ class AppController extends ChangeNotifier {
     });
     // 硬性要求：启动即静默恢复
     await dsh.restoreOnBoot();
+    await zcode.restoreOnBoot();
+    await antigravity.restoreOnBoot();
     await _maybeStartGuard();
     refreshSessions();
   }
@@ -94,6 +104,25 @@ class AppController extends ChangeNotifier {
     return r;
   }
 
+  Future<AuthResult> loginZcode(Uri url, {String? label}) async {
+    final r = await zcode.loginFromUrl(url, label: label);
+    if (r.ok) {
+      await refreshSessions();
+      _devices = await deviceMeta.load();
+    }
+    notifyListeners();
+    return r;
+  }
+
+  Future<AuthResult> loginAntigravity(Uri url, {String? label}) async {
+    final r = await antigravity.loginFromUrl(url, label: label);
+    if (r.ok) {
+      _devices = await deviceMeta.load();
+    }
+    notifyListeners();
+    return r;
+  }
+
   Future<void> logoutDsh() async {
     await dsh.logout(wipeCredentials: true);
     await guard.stop();
@@ -104,6 +133,8 @@ class AppController extends ChangeNotifier {
   Future<void> wipeAllCredentials() async {
     await vault.wipeAll();
     await dsh.logout(wipeCredentials: false);
+    await zcode.logout(wipeCredentials: false);
+    await antigravity.logout(wipeCredentials: false);
     await guard.stop();
     _devices = [];
     _sessions = [];

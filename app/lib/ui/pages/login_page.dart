@@ -118,9 +118,34 @@ class _LoginPageState extends State<LoginPage> {
                   const SizedBox(height: 16),
                   Row(
                     children: [
-                      Expanded(child: _platformCard(context, 'ZCode', 'Phase 2 接入')),
+                      Expanded(
+                        child: _platformCard(
+                          context,
+                          'ZCode',
+                          _pairStatusLine(widget.controller.zcode.status.value, '粘贴配对 URL'),
+                          enabled: true,
+                          onTap: () => _showUrlDialog(
+                            title: '连接 ZCode',
+                            hint: 'https://…/remote/v4?sid=…&mid=… 或 V1 ?sid=&hash=&t=',
+                            onLogin: (u) => widget.controller.loginZcode(u),
+                          ),
+                        ),
+                      ),
                       const SizedBox(width: 12),
-                      Expanded(child: _platformCard(context, 'Antigravity', 'Phase 3 接入')),
+                      Expanded(
+                        child: _platformCard(
+                          context,
+                          'Antigravity',
+                          _pairStatusLine(widget.controller.antigravity.status.value,
+                              '远控 URL（Chrome 登录）'),
+                          enabled: true,
+                          onTap: () => _showUrlDialog(
+                            title: '连接 Antigravity',
+                            hint: 'https://antigravity.google.com/r/<id>',
+                            onLogin: (u) => widget.controller.loginAntigravity(u),
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ],
@@ -140,15 +165,77 @@ class _LoginPageState extends State<LoginPage> {
     return 'disconnected';
   }
 
-  Widget _platformCard(BuildContext context, String name, String note) {
+  String _pairStatusLine(AdapterStatus s, String fallback) {
+    if (s.detail != null && s.detail!.isNotEmpty) return s.detail!;
+    return fallback;
+  }
+
+  Future<void> _showUrlDialog({
+    required String title,
+    required String hint,
+    required Future<AuthResult> Function(Uri) onLogin,
+  }) async {
+    final ctrl = TextEditingController();
+    final raw = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(hint, style: Theme.of(ctx).textTheme.bodySmall),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              keyboardType: TextInputType.url,
+              maxLines: 3,
+              minLines: 1,
+              autofocus: true,
+              decoration: const InputDecoration(hintText: '粘贴 URL…'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('连接')),
+        ],
+      ),
+    );
+    if (raw == null || raw.isEmpty) return;
+    final u = Uri.tryParse(raw);
+    if (u == null) {
+      setState(() => _error = 'URL 不可解析');
+      return;
+    }
+    setState(() => _busy = true);
+    final r = await onLogin(u);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _error = r.ok ? null : (r.error ?? '登录失败');
+    });
+  }
+
+  Widget _platformCard(BuildContext context, String name, String note,
+      {bool enabled = false, VoidCallback? onTap}) {
     final theme = Theme.of(context);
     return GlassCard(
       padding: const EdgeInsets.all(14),
+      onTap: enabled ? onTap : null,
       child: Column(
         children: [
           Text(name, style: theme.textTheme.titleMedium),
           const SizedBox(height: 4),
-          Text(note, style: theme.textTheme.labelSmall),
+          Text(
+            note,
+            style: theme.textTheme.labelSmall,
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
         ],
       ),
     );

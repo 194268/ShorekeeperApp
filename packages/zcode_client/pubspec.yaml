@@ -1,0 +1,13 @@
+name: zcode_client
+description: ZCode 远控协议客户端（V1/V2 双代配对 + V2 云 relay 会话/事件流）。
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.14.3
+
+dependencies: {}
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^6.0.0
