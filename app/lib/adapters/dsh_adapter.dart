@@ -535,6 +535,9 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
 
   List<String> debugLog() => List.unmodifiable(_logLines);
 
+  /// 当前 DSH base URL（未登录为 null）。守听服务据此派生 VCP 桥地址。
+  String? get debugBaseUrl => _baseUrl;
+
   @override
   Future<void> dispose() async {
     _disposed = true;

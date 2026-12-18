@@ -2,9 +2,10 @@ import 'package:flutter/material.dart';
 
 import '../../state/app_controller.dart';
 import '../../theme/glass.dart';
+import '../../theme/ocean_tokens.dart';
 import '../../theme/wave_backdrop.dart';
 
-/// 设置页 —— 登出/清除凭据/调试日志。
+/// 设置页 —— 守听服务（legacy 迁移）/ 登出 / 清除凭据。
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key, required this.controller});
 
@@ -87,25 +88,153 @@ class SettingsPage extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 16),
-              GlassCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('关于', style: theme.textTheme.titleMedium),
-                    const SizedBox(height: 6),
-                    Text(
-                      '守岸人 shorekeeper_app 0.4.0 · Phase 1\n'
-                      'DSH 远程连接已就绪；ZCode（Phase 2）与 Antigravity（Phase 3）接入中。\n'
-                      '数据主权在 PC：App 是统一控制视图。',
-                      style: theme.textTheme.bodyMedium,
-                    ),
-                  ],
-                ),
-              ),
+              _GuardCard(controller: controller),
+              const SizedBox(height: 16),
+  GlassCard(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('关于', style: theme.textTheme.titleMedium),
+        const SizedBox(height: 6),
+        Text(
+          '守岸人 shorekeeper_app 0.4.0 · Phase 1\n'
+          'DSH 远程连接已就绪；ZCode（Phase 2）与 Antigravity（Phase 3）接入中。\n'
+          '数据主权在 PC：App 是统一控制视图。',
+          style: theme.textTheme.bodyMedium,
+        ),
+      ],
+    ),
+  ),
             ],
           ),
         ),
       ),
     );
+  }
+}
+
+/// 守听服务卡 —— legacy KeepAliveService 的用户面：桥 URL 覆盖、探针、Tailscale。
+class _GuardCard extends StatefulWidget {
+  const _GuardCard({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_GuardCard> createState() => _GuardCardState();
+}
+
+class _GuardCardState extends State<_GuardCard> {
+  final _urlCtrl = TextEditingController();
+  bool? _probeOk;
+  bool _probing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _urlCtrl.text = widget.controller.bridgeUrlOverride ?? '';
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 只初始化一次文本框，避免重建覆盖输入
+  }
+
+  AppController get _controller => widget.controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final bridgeOnline = _controller.guard.bridgeOnline.value;
+    final host = Uri.tryParse(_controller.dsh.debugBaseUrl ?? '')?.host ?? '';
+    return GlassCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.notifications_active_outlined,
+                  size: 18, color: theme.oceanAccent),
+              const SizedBox(width: 8),
+              Text('守听服务', style: theme.textTheme.titleMedium),
+              const Spacer(),
+              StatusPill(
+                state: bridgeOnline ? 'connected' : 'disconnected',
+                label: bridgeOnline ? '桥在线' : '桥离线',
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '后台 SSE 守听（legacy 直迁）：回复完成/断线补课/跨话题通知。'
+            '桥地址默认取 DSH 主机 :7777，可覆盖。',
+            style: theme.textTheme.bodyMedium,
+          ),
+          if (host.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text('DSH 主机：$host', style: theme.textTheme.labelSmall),
+          ],
+          const SizedBox(height: 10),
+          TextField(
+            controller: _urlCtrl,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              hintText: 'http://<DSH主机>:7777/api/events（留空 = 自动派生）',
+              labelText: '桥 SSE URL 覆盖',
+            ),
+            onSubmitted: (_) => _save(),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              OutlinedButton.icon(
+                icon: _probing
+                    ? const SizedBox(
+                        width: 14, height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.radar, size: 18),
+                label: const Text('探测桥'),
+                onPressed: _probing ? null : _probe,
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.open_in_new, size: 18),
+                label: const Text('打开 Tailscale'),
+                onPressed: () => _controller.guard.launchTailscale(),
+              ),
+              const Spacer(),
+              if (_probeOk != null)
+                Icon(
+                  _probeOk! ? Icons.check_circle : Icons.cancel,
+                  size: 18,
+                  color: _probeOk! ? OceanTokens.stateConnected : theme.colorScheme.error,
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.tonal(onPressed: _save, child: const Text('保存桥地址')),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _save() async {
+    await _controller.setBridgeUrlOverride(_urlCtrl.text);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('桥地址已保存，守听服务已重启')));
+    }
+  }
+
+  Future<void> _probe() async {
+    final host = Uri.tryParse(_controller.dsh.debugBaseUrl ?? '')?.host ??
+        Uri.tryParse(_urlCtrl.text)?.host ??
+        '';
+    setState(() => _probing = true);
+    final ok = await _controller.guard.probeBridge(host);
+    if (mounted) setState(() { _probing = false; _probeOk = ok; });
   }
 }

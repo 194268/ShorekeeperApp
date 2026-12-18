@@ -26,7 +26,7 @@ class _ChatPageState extends State<ChatPage> {
   StreamSubscription<AgentEvent>? _sub;
   bool _historyLoading = true;
   bool _busy = false;
-  List<ApprovalRequestEvent> _pendingApprovals = [];
+  final List<ApprovalRequestEvent> _pendingApprovals = [];
 
   @override
   void initState() {
