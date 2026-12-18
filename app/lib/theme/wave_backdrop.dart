@@ -78,7 +78,7 @@ class _WaveBackdropState extends State<WaveBackdrop>
             ),
           ),
         ),
-        Positioned.fill(child: IgnorePointer(child: widget.child)),
+        Positioned.fill(child: widget.child),
       ],
     );
   }
