@@ -14,7 +14,6 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            <!-- singleTask：点击通知秒回已有实例，不重建 Activity（legacy 同款） -->
             android:launchMode="singleTask"
             android:taskAffinity=""
             android:theme="@style/LaunchTheme"
@@ -40,7 +39,6 @@
             android:name="flutterEmbedding"
             android:value="2" />
 
-        <!-- 守听前台服务：stopWithTask=false —— 用户滑掉任务卡时服务不连坐停止（legacy 同款） -->
         <service
             android:name=".GuardService"
             android:exported="false"
@@ -57,7 +55,6 @@
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>
         </intent>
-        <!-- Tailscale 双发行版探测（官方/Play 与 F-Droid） -->
         <package android:name="com.tailscale.ipn"/>
         <package android:name="io.tailscale.ipn"/>
     </queries>
