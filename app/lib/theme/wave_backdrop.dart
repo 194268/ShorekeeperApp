@@ -11,10 +11,18 @@ import 'ocean_tokens.dart';
 /// 性能红线：Ticker 手动节流 30fps（34ms）；RepaintBoundary 隔离；
 /// 滚动时暂停（外部传 [animating]=false）。
 class WaveBackdrop extends StatefulWidget {
-  const WaveBackdrop({super.key, required this.child, this.animating = true});
+  const WaveBackdrop({
+    super.key,
+    required this.child,
+    this.animating = true,
+    this.tint,
+  });
 
   final Widget child;
   final bool animating;
+
+  /// 平台色调（可选）——与海浪主色混合，实现「同一海浪体系内的平台区分」。
+  final Color? tint;
 
   @override
   State<WaveBackdrop> createState() => _WaveBackdropState();
@@ -71,8 +79,12 @@ class _WaveBackdropState extends State<WaveBackdrop>
                 painter: _WavePainter(
                   time: _time,
                   bright: theme.brightness,
-                  accent: theme.oceanAccent,
-                  accent2: theme.oceanAccent2,
+                  accent: widget.tint == null
+                      ? theme.oceanAccent
+                      : Color.lerp(theme.oceanAccent, widget.tint, 0.55)!,
+                  accent2: widget.tint == null
+                      ? theme.oceanAccent2
+                      : Color.lerp(theme.oceanAccent2, widget.tint, 0.55)!,
                 ),
               ),
             ),

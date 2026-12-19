@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 
 export 'ocean_tokens.dart' show OceanThemeX;
@@ -83,6 +85,46 @@ class GlassCard extends StatelessWidget {
   }
 
   static const _radius = BorderRadius.all(Radius.circular(18));
+}
+
+/// 磨砂玻璃 chrome（顶栏/悬浮条）—— dsh-Go 铁律：只有 chrome/sheet 真模糊
+/// （card/pill 半透明填充保滚动性能）。
+class GlassChrome extends StatelessWidget {
+  const GlassChrome({super.key, this.child, this.padding});
+
+  final Widget? child;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final light = theme.brightness == Brightness.light;
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(
+            sigmaX: OceanTokens.glassBlurLight,
+            sigmaY: OceanTokens.glassBlurLight),
+        child: Container(
+          padding: padding,
+          decoration: BoxDecoration(
+            color: light
+                ? Colors.white.withValues(alpha: OceanTokens.glassChromeFillLight)
+                : OceanTokens.bgTopDark.withValues(
+                    alpha: OceanTokens.glassChromeFillDark),
+            border: Border(
+              bottom: BorderSide(
+                color: light
+                    ? OceanTokens.inkLight.withValues(alpha: OceanTokens.hairlineAlpha)
+                    : Colors.white.withValues(alpha: OceanTokens.hairlineAlphaDark),
+                width: 0.5,
+              ),
+            ),
+          ),
+          child: child,
+        ),
+      ),
+    );
+  }
 }
 
 /// 连接状态胶囊指示。

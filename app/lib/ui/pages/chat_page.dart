@@ -130,10 +130,14 @@ class _ChatPageState extends State<ChatPage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final accent = theme.platformAccent(widget.session.platform);
     return WaveBackdrop(
+      tint: accent, // 平台色调：同一海浪体系内的区分
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(
+          flexibleSpace: const GlassChrome(),
+          backgroundColor: Colors.transparent,
           title: Text(
             widget.session.title,
             maxLines: 1,
@@ -153,6 +157,16 @@ class _ChatPageState extends State<ChatPage> {
         body: SafeArea(
           child: Column(
             children: [
+              // 平台渐变细线 —— 数据流动暗示（平台色→透明）
+              Container(
+                height: 2,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(colors: [
+                    accent.withValues(alpha: 0.65),
+                    accent.withValues(alpha: 0.0),
+                  ]),
+                ),
+              ),
               Expanded(
                 child: _historyLoading
                     ? const Center(child: CircularProgressIndicator())

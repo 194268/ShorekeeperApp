@@ -241,6 +241,8 @@ class _VcpPageState extends State<VcpPage> {
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(
+          flexibleSpace: const GlassChrome(),
+          backgroundColor: Colors.transparent,
           title: GestureDetector(
             onTap: _showTopicPicker,
             child: Row(

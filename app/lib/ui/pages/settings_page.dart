@@ -19,7 +19,11 @@ class SettingsPage extends StatelessWidget {
       animating: false,
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        appBar: AppBar(title: Text('设置', style: theme.textTheme.titleMedium)),
+        appBar: AppBar(
+          flexibleSpace: const GlassChrome(),
+          backgroundColor: Colors.transparent,
+          title: Text('设置', style: theme.textTheme.titleMedium),
+        ),
         body: SafeArea(
           child: ListView(
             padding: const EdgeInsets.all(16),

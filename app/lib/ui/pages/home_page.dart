@@ -77,6 +77,8 @@ class _HomePageState extends State<HomePage> {
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(
+          flexibleSpace: const GlassChrome(),
+          backgroundColor: Colors.transparent,
           title: Text('守岸人', style: theme.textTheme.titleLarge),
           leading: _TailscaleButton(controller: controller),
           actions: [
