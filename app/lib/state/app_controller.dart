@@ -185,6 +185,24 @@ class AppController extends ChangeNotifier {
     return r;
   }
 
+  /// 注入 z.ai JWT 并重连（OAuth 人工步骤完成后调用）。
+  Future<AuthResult> zcodeLoginJwt(String jwt) async {
+    final r = await zcode.connectWithJwt(jwt);
+    if (r.ok) await refreshSessions();
+    notifyListeners();
+    return r;
+  }
+
+  /// 打开 z.ai 登录页（Custom Tabs；登录后 JWT 在浏览器 localStorage 键
+  /// zcodejwttoken —— 用户复制粘贴回 App，docs/phase0/09）。
+  Future<void> openZaiLogin() async {
+    await _launchCustomTabs(
+        Uri.parse('https://chat.z.ai/auth?response_type=code'
+            '&client_id=client_P8X5CMWmlaRO9gyO-KSqtg'
+            '&redirect_uri=${Uri.encodeComponent('https://zcode.z.ai/web-remote/callback')}'
+            '&state=shorekeeper'));
+  }
+
   Future<AuthResult> loginAntigravity(Uri url, {String? label}) async {
     final r = await antigravity.loginFromUrl(url, label: label);
     if (r.ok) {

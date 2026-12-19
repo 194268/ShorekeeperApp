@@ -141,6 +141,8 @@ class _ChatPageState extends State<ChatPage> {
             style: theme.textTheme.titleMedium,
           ),
           actions: [
+            if (widget.session.platform == AgentPlatform.zcode)
+              _ModelSwitcher(controller: widget.controller, sessionId: widget.session.sessionId),
             IconButton(
               tooltip: '打断',
               icon: const Icon(Icons.stop_circle_outlined),
@@ -282,4 +284,98 @@ class _ChatLine {
   _ChatLine({required this.role, required this.text});
   final String role;
   final String text;
+}
+
+/// 模型/思考等级切换（ZCode：switchModelConfig 三字段必填，
+/// thought 取 config.thoughtLevels；docs/phase0/08 §11/§20）。
+class _ModelSwitcher extends StatelessWidget {
+  const _ModelSwitcher({required this.controller, required this.sessionId});
+
+  final AppController controller;
+  final String sessionId;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final zcode = controller.zcode;
+    return AnimatedBuilder(
+      animation: zcode,
+      builder: (context, _) {
+        final cfg = zcode.sessionConfig(sessionId);
+        final label = cfg == null
+            ? '模型'
+            : '${cfg['model'] ?? '?'} · ${cfg['thought'] ?? '?'}';
+        return TextButton(
+          onPressed: () => _pick(context, cfg),
+          child: Text(label,
+              style: theme.textTheme.labelSmall
+                  ?.copyWith(color: theme.oceanAccent)),
+        );
+      },
+    );
+  }
+
+  Future<void> _pick(BuildContext context, Map<String, dynamic>? cfg) async {
+    final thoughtLevels = (cfg?['thoughtLevels'] as List?)
+            ?.map((e) => e.toString())
+            .toList() ??
+        ['off', 'low', 'high'];
+    final sel = await showDialog<(String, String)>(
+      context: context,
+      builder: (ctx) {
+        String model = cfg?['model']?.toString() ?? '';
+        String thought = cfg?['thought']?.toString() ?? thoughtLevels.first;
+        return StatefulBuilder(
+          builder: (ctx, setState) => AlertDialog(
+            title: const Text('模型 / 思考等级'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: TextEditingController(text: model),
+                  decoration: const InputDecoration(
+                      labelText: 'model（如 glm-5.3）'),
+                  onChanged: (v) => model = v.trim(),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  children: [
+                    for (final t in thoughtLevels)
+                      ChoiceChip(
+                        label: Text(t),
+                        selected: thought == t,
+                        onSelected: (_) => setState(() => thought = t),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('取消')),
+              FilledButton(
+                  onPressed: () => Navigator.pop(ctx, (model, thought)),
+                  child: const Text('切换')),
+            ],
+          ),
+        );
+      },
+    );
+    if (sel == null || sel.$1.isEmpty) return;
+    try {
+      await controller.zcode.switchModel(sessionId,
+          model: sel.$1, thought: sel.$2);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已切换：${sel.$1} · ${sel.$2}')));
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('切换失败：$e')));
+      }
+    }
+  }
 }

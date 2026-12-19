@@ -129,13 +129,9 @@ class _LoginPageState extends State<LoginPage> {
                         child: _platformCard(
                           context,
                           'ZCode',
-                          _pairStatusLine(widget.controller.zcode.status.value, '粘贴配对 URL'),
+                          _pairStatusLine(widget.controller.zcode.status.value, '粘贴配对 URL + JWT'),
                           enabled: true,
-                          onTap: () => _showUrlDialog(
-                            title: '连接 ZCode',
-                            hint: 'https://…/remote/v4?sid=…&mid=… 或 V1 ?sid=&hash=&t=',
-                            onLogin: (u) => widget.controller.loginZcode(u),
-                          ),
+                          onTap: _showZcodeLogin,
                         ),
                       ),
                       const SizedBox(width: 12),
@@ -175,6 +171,82 @@ class _LoginPageState extends State<LoginPage> {
   String _pairStatusLine(AdapterStatus s, String fallback) {
     if (s.detail != null && s.detail!.isNotEmpty) return s.detail!;
     return fallback;
+  }
+
+  /// ZCode 登录：配对 URL（V2/V1）+ z.ai JWT（OAuth 人工步骤产物，粘贴注入；
+  /// docs/phase0/09：redirect_uri 白名单官方持有，App 无法自动截获 code 之外的
+  /// 浏览器内 JWT——「打开 z.ai 登录页」提供 Chrome 登录便利，JWT 手工粘贴兜底）。
+  Future<void> _showZcodeLogin() async {
+    final urlCtrl = TextEditingController();
+    final jwtCtrl = TextEditingController();
+    final r = await showDialog<AuthResult>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('连接 ZCode'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: urlCtrl,
+                keyboardType: TextInputType.url,
+                maxLines: 2,
+                minLines: 1,
+                decoration: const InputDecoration(
+                  hintText: 'https://zcode.z.ai/remote/v4?sid=…&mid=…',
+                  labelText: '配对 URL',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: jwtCtrl,
+                maxLines: 3,
+                minLines: 1,
+                decoration: const InputDecoration(
+                  hintText: '登录 z.ai 后取 localStorage 键 zcodejwttoken 粘贴',
+                  labelText: 'z.ai JWT（加密存储）',
+                ),
+              ),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  icon: const Icon(Icons.open_in_new, size: 16),
+                  label: const Text('打开 z.ai 登录页'),
+                  onPressed: () => widget.controller.openZaiLogin(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, AuthResult(false)),
+            child: const Text('仅配对'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, AuthResult(true)),
+            child: const Text('连接'),
+          ),
+        ],
+      ),
+    );
+    if (r == null) return; // 取消
+    final raw = urlCtrl.text.trim();
+    if (raw.isNotEmpty) {
+      final u = Uri.tryParse(raw);
+      if (u != null) await widget.controller.loginZcode(u);
+    }
+    final jwt = jwtCtrl.text.trim();
+    if (jwt.isNotEmpty && mounted) {
+      final r2 = await widget.controller.zcodeLoginJwt(jwt);
+      if (mounted && !r2.ok) {
+        setState(() => _error = r2.error ?? 'JWT 登录失败');
+      }
+    }
+    if (mounted) setState(() {});
   }
 
   Future<void> _showUrlDialog({

@@ -1,0 +1,731 @@
+/// Layer 4 —— Conversation V4（docs/phase0/08 ground truth，host bundle 提取）。
+///
+/// 传输承载：rpc-frame 逻辑字节 = JSON-RPC 信封 UTF-8（§3 Rue）：
+/// ```
+/// request      {id, method, params?}
+/// notification {method, params?}
+/// response     {id, result}
+/// error        {id, error:{code:int, message, data?}}
+/// ```
+/// 事件通知方法 `v4/conversation/frame`，载荷 = wire 帧（complete/fragment，
+/// wireVersion=3）→ 组装出 topic 帧 `{topic, subscriptionId, fromSeq, toSeq,
+/// payload:{kind:"snapshot"|:"deltas",…}}`。
+///
+/// 版本纪律：hello/wire = 3；snapshot/sessions-index payload 内 = 1。
+library;
+
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'crc32.dart';
+
+/// V4 常量（§0/§5.2/§18）。
+class V4Const {
+  V4Const._();
+
+  /// hello / wire 帧版本。
+  static const wireVersion = 3;
+
+  /// payload（snapshot 等）内版本。
+  static const payloadVersion = 1;
+
+  /// topic wire 帧分片上限（Ee.logicalFrameAssemblyMaxFragments，≠ rpc-frame 的 64）。
+  static const topicMaxFragments = 1024;
+
+  /// topic 逻辑帧上限 16MB。
+  static const topicMaxBytes = 16 * 1024 * 1024;
+
+  /// RPC 方法表（zt）与通知表（ds）——移动端用到的子集。
+  static const mConversationSubscribe = 'v4/conversation/subscribe';
+  static const mConversationResync = 'v4/conversation/resync';
+  static const mConversationUnsubscribe = 'v4/conversation/unsubscribe';
+  static const mConversationRowsRange = 'v4/conversation/rowsRange';
+  static const mSessionsIndexReconcile = 'v4/sessionsIndex/reconcile';
+  static const mCommand = 'v4/command';
+  static const nConversationFrame = 'v4/conversation/frame';
+}
+
+// ---------------- JSON-RPC 信封 ----------------
+
+int _rpcId = 0;
+
+/// 请求信封 {id, method, params}。
+Map<String, dynamic> v4Request(String method, Map<String, dynamic> params) =>
+    {'id': ++_rpcId, 'method': method, 'params': params};
+
+/// 通知信封 {method, params}。
+Map<String, dynamic> v4Notification(String method, Map<String, dynamic> params) =>
+    {'method': method, 'params': params};
+
+/// clientHello（§2.1）：手机端 clientKind="mobileRemote"，protocolVersion=3。
+Map<String, dynamic> buildClientHello({
+  required String clientId,
+  String appVersion = 'unknown',
+}) =>
+    {
+      'kind': 'clientHello',
+      'protocolVersion': V4Const.wireVersion,
+      'clientId': clientId,
+      'clientKind': 'mobileRemote',
+      'appVersion': appVersion,
+      'capabilities': {
+        'workflowRunDeltas': true,
+        'historyFirst': true,
+      },
+    };
+
+/// workspace 定位四元组（ZH/z）：workspaceKey 必填。
+Map<String, dynamic> v4Workspace({
+  required String workspaceKey,
+  String? workspacePath,
+  String? workspaceIdentity,
+  String? remoteSessionId,
+}) =>
+    {
+      'workspaceKey': workspaceKey,
+      if (workspacePath != null) 'workspacePath': workspacePath,
+      if (workspaceIdentity != null) 'workspaceIdentity': workspaceIdentity,
+      if (remoteSessionId != null) 'remoteSessionId': remoteSessionId,
+    };
+
+/// conversation/subscribe 参数（oSe + §4.2）。
+Map<String, dynamic> buildConversationSubscribe({
+  required String sessionId,
+  required Map<String, dynamic> workspace,
+  String connectionId = 'shorekeeper',
+  String clientMode = 'web-remote-replayable',
+  ({String logEpoch, int seq})? base,
+  String visibility = 'foreground',
+}) =>
+    {
+      'topic': 'conversation/$sessionId',
+      'connectionId': connectionId,
+      'clientMode': clientMode,
+      'workspace': workspace,
+      if (base != null)
+        'base': {'logEpoch': base.logEpoch, 'seq': base.seq},
+      'visibility': visibility,
+    };
+
+/// sessionsIndex 订阅参数（controller 版 wat；topic = sessions-index/<identity>）。
+Map<String, dynamic> buildSessionsIndexSubscribe({
+  required Map<String, dynamic> workspace,
+  String connectionId = 'shorekeeper',
+  String clientMode = 'web-remote-replayable',
+}) =>
+    {
+      'topic': 'sessions-index/${workspace['workspaceIdentity'] ?? workspace['workspaceKey']}',
+      'connectionId': connectionId,
+      'clientMode': clientMode,
+      'workspace': workspace,
+    };
+
+/// resync 参数（pSe/vat）：游标回退或强制快照。
+Map<String, dynamic> buildConversationResync({
+  required String topic,
+  required String subscriptionId,
+  String connectionId = 'shorekeeper',
+  ({String logEpoch, int seq})? base,
+  bool forceSnapshot = true,
+}) =>
+    {
+      'topic': topic,
+      'subscriptionId': subscriptionId,
+      'connectionId': connectionId,
+      'base': base == null
+          ? null
+          : {'logEpoch': base.logEpoch, 'seq': base.seq},
+      'forceSnapshot': forceSnapshot,
+    };
+
+/// rowsRange 参数（§4.4，limit ≤ 200）。
+Map<String, dynamic> buildRowsRange({
+  required Map<String, dynamic> workspace,
+  required String sessionId,
+  int? beforeRowId,
+  int limit = 200,
+}) =>
+    {
+      'workspace': workspace,
+      'sessionId': sessionId,
+      if (beforeRowId != null) 'beforeRowId': beforeRowId,
+      'limit': limit,
+    };
+
+// ---------------- 命令（v4/command） ----------------
+
+/// 命令 envelope（§9.1 Yct）：commandId 幂等、baseRevision 乐观锁、
+/// inputOrigin="mobile"。
+Map<String, dynamic> buildCommand({
+  required String commandId,
+  required String clientId,
+  String? sessionId,
+  int? baseRevision,
+  required String type,
+  required Map<String, dynamic> payload,
+  Map<String, dynamic>? workspace,
+}) =>
+    {
+      if (workspace != null) 'workspace': workspace,
+      'inputOrigin': 'mobile',
+      'commandId': commandId,
+      'clientId': clientId,
+      'sessionId': sessionId,
+      if (baseRevision != null) 'baseRevision': baseRevision,
+      'type': type,
+      'payload': payload,
+      'issuedAt': DateTime.now().millisecondsSinceEpoch,
+    };
+
+/// 常用命令 payload 构造器（全部按 §9.3 zc schema 字段名）。
+class V4Commands {
+  V4Commands._();
+
+  static const createSession = 'createSession';
+  static const sendText = 'sendText';
+  static const stop = 'stop';
+  static const resolveInteraction = 'resolveInteraction';
+  static const switchModelConfig = 'switchModelConfig';
+  static const sendQueuedNow = 'sendQueuedNow';
+  static const editQueueItem = 'editQueueItem';
+  static const deleteQueueItem = 'deleteQueueItem';
+  static const reorderQueueItem = 'reorderQueueItem';
+  static const setAutoDrain = 'setAutoDrain';
+  static const cancelBackgroundWork = 'cancelBackgroundWork';
+  static const renameSession = 'renameSession';
+
+  static Map<String, dynamic> createSessionPayload({
+    required String workspaceId,
+    String? text,
+  }) =>
+      {
+        'workspaceId': workspaceId,
+        if (text != null)
+          'firstInput': {'text': text},
+      };
+
+  static Map<String, dynamic> sendTextPayload(String text,
+      {String delivery = 'startNow'}) =>
+      {
+        'text': text,
+        'requestedDelivery': delivery, // startNow | queue | guide
+      };
+
+  static const stopPayload = <String, dynamic>{};
+
+  /// resolveInteraction：四字段互斥可选（§9.3/§20）。
+  static Map<String, dynamic> resolveInteractionPayload(
+          String interactionId,
+          {String? optionId,
+          String? freeText,
+          String? action}) =>
+      {
+        'interactionId': interactionId,
+        'answer': {
+          if (optionId != null) 'optionId': optionId,
+          if (freeText != null) 'freeText': freeText,
+          if (action != null) 'action': action, // accept | decline | cancel
+        },
+      };
+
+  /// switchModelConfig：三字段全部必填（§20 陷阱）。
+  static Map<String, dynamic> switchModelConfigPayload({
+    required String provider,
+    required String model,
+    required String thought,
+  }) =>
+      {'provider': provider, 'model': model, 'thought': thought};
+
+  static Map<String, dynamic> renameSessionPayload(String title) =>
+      {'title': title};
+}
+
+/// 命令 ack（§9.1 UM）：stale 非错误——带 revisionAtDecision 供 CAS 重试。
+class V4CommandAck {
+  V4CommandAck(this.raw)
+      : commandId = raw['commandId']?.toString() ?? '',
+        status = raw['status']?.toString() ?? '',
+        message = raw['message']?.toString(),
+        revisionAtDecision =
+            raw['revisionAtDecision'] is num ? (raw['revisionAtDecision'] as num).toInt() : null;
+  final Map<String, dynamic> raw;
+  final String commandId;
+  final String status; // accepted|rejected|stale|duplicate|noop|failed
+  final String? message;
+  final int? revisionAtDecision;
+  bool get ok => status == 'accepted' || status == 'duplicate' || status == 'noop';
+  bool get stale => status == 'stale';
+}
+
+/// CAS 命令发送器（§9.1 ub 语义）：stale ≤4 次，revisionAtDecision 回填。
+class V4CasSender {
+  V4CasSender({
+    required this.send,
+    this.maxAttempts = 4,
+    this.currentRevision = 0,
+  });
+
+  /// 发送一条命令并等待 ack（由会话通道桥接）。
+  final Future<V4CommandAck> Function(Map<String, dynamic> envelope) send;
+  final int maxAttempts;
+  int currentRevision;
+
+  Future<V4CommandAck> run({
+    required String commandId,
+    required String clientId,
+    String? sessionId,
+    required String type,
+    required Map<String, dynamic> payload,
+    Map<String, dynamic>? workspace,
+  }) async {
+    var revision = currentRevision;
+    V4CommandAck last = V4CommandAck({'status': 'failed', 'commandId': commandId});
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      final envelope = buildCommand(
+        commandId: commandId,
+        clientId: clientId,
+        sessionId: sessionId,
+        baseRevision: revision,
+        type: type,
+        payload: payload,
+        workspace: workspace,
+      );
+      final ack = await send(envelope);
+      if (!ack.stale) {
+        if (ack.ok && ack.revisionAtDecision != null) {
+          currentRevision = ack.revisionAtDecision!;
+        }
+        return ack;
+      }
+      last = ack;
+      revision = ack.revisionAtDecision ?? revision;
+    }
+    return last; // 连续 stale：把最后一次交调用方判断（消息含 revisionAtDecision）
+  }
+}
+
+// ---------------- wire 帧（complete/fragment）组装 ----------------
+
+/// topic wire 帧分片组装器（§5.2：logicalFrameId 聚片、crc32、16MB、1024 片）。
+class TopicWireAssembler {
+  final Map<String, _TopicAssembly> _staged = {};
+
+  /// 喂入 wire 帧载荷（v4/conversation/frame 通知的 params）。
+  /// complete 直接返回内层帧；fragment 收齐返回，否则 null。
+  Map<String, dynamic>? ingest(Map<String, dynamic> wire) {
+    final kind = wire['kind']?.toString();
+    if (kind == 'complete') {
+      return wire['frame'] as Map<String, dynamic>?;
+    }
+    if (kind != 'fragment') return null;
+    final id = wire['logicalFrameId']?.toString() ?? '';
+    final idx = _intOf(wire['fragmentIndex']) ?? -1;
+    final count = _intOf(wire['fragmentCount']) ?? -1;
+    final logicalBytes = _intOf(wire['logicalBytes']) ?? -1;
+    final dataB64 = wire['dataBase64']?.toString() ?? '';
+    final checksum =
+        (wire['checksum'] as Map<String, dynamic>?)?['value']?.toString() ?? '';
+    if (id.isEmpty || count <= 0 || count > V4Const.topicMaxFragments) return null;
+    if (idx < 0 || idx >= count) return null;
+    if (logicalBytes <= 0 || logicalBytes > V4Const.topicMaxBytes) return null;
+
+    final asm = _staged.putIfAbsent(
+        id, () => _TopicAssembly(count, logicalBytes, checksum));
+    if (asm.count != count || asm.logicalBytes != logicalBytes) {
+      _staged.remove(id);
+      return null;
+    }
+    final bytes = base64Decode(dataB64);
+    asm.parts[idx] = bytes;
+    if (asm.parts.length == count) {
+      _staged.remove(id);
+      final full = Uint8List(logicalBytes);
+      var off = 0;
+      for (var i = 0; i < count; i++) {
+        final p = asm.parts[i]!;
+        full.setRange(off, off + p.length, p);
+        off += p.length;
+      }
+      if (crc32Hex(full) != checksum) return null;
+      try {
+        final j = jsonDecode(utf8.decode(full));
+        return j is Map<String, dynamic> ? j : null;
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  int? _intOf(Object? v) => v is int ? v : (v is num ? v.toInt() : null);
+}
+
+class _TopicAssembly {
+  _TopicAssembly(this.count, this.logicalBytes, this.checksum);
+  final int count;
+  final int logicalBytes;
+  final String checksum;
+  final Map<int, Uint8List> parts = {};
+}
+
+// ---------------- topic 帧与 snapshot/deltas 解析 ----------------
+
+/// topic 帧投影（xM）。
+class V4TopicFrame {
+  V4TopicFrame(this.raw)
+      : topic = raw['topic']?.toString() ?? '',
+        subscriptionId = raw['subscriptionId']?.toString() ?? '',
+        fromSeq = _intOf(raw['fromSeq']) ?? 0,
+        toSeq = _intOf(raw['toSeq']) ?? 0;
+  final Map<String, dynamic> raw;
+  final String topic;
+  final String subscriptionId;
+  final int fromSeq;
+  final int toSeq;
+
+  bool get isSnapshot =>
+      (raw['payload'] as Map<String, dynamic>?)?['kind'] == 'snapshot';
+  bool get isDeltas =>
+      (raw['payload'] as Map<String, dynamic>?)?['kind'] == 'deltas';
+
+  /// snapshot 原始载荷（§6 pte）。
+  Map<String, dynamic>? get snapshot =>
+      (raw['payload'] as Map<String, dynamic>?)?['snapshot'] as Map<String, dynamic>?;
+
+  /// deltas 列表（§7 uJ）。
+  List<Map<String, dynamic>> get deltas {
+    final p = raw['payload'] as Map<String, dynamic>?;
+    final d = p?['deltas'];
+    return d is List
+        ? d.whereType<Map<String, dynamic>>().toList()
+        : <Map<String, dynamic>>[];
+  }
+
+  static int? _intOf(Object? v) => v is int ? v : (v is num ? v.toInt() : null);
+}
+
+/// 会话行 kind（§8 全集；未知 kind 容忍为 unreadable，绝不能丢帧）。
+enum V4RowKind {
+  turnHeader,
+  userInput,
+  assistantText,
+  reasoning,
+  toolCall,
+  artifact,
+  subagent,
+  hookInvocation,
+  timelineMarker,
+  unreadable,
+}
+
+V4RowKind _rowKindOf(String? k) => switch (k) {
+        'turnHeader' => V4RowKind.turnHeader,
+        'userInput' => V4RowKind.userInput,
+        'assistantText' => V4RowKind.assistantText,
+        'reasoning' => V4RowKind.reasoning,
+        'toolCall' => V4RowKind.toolCall,
+        'artifact' => V4RowKind.artifact,
+        'subagent' => V4RowKind.subagent,
+        'hookInvocation' => V4RowKind.hookInvocation,
+        'timelineMarker' => V4RowKind.timelineMarker,
+        _ => V4RowKind.unreadable, // 前向兼容：未知 kind 不丢
+      };
+
+/// 会话行投影（基座 ft + 各 kind 关键字段；保留 raw）。
+class V4Row {
+  V4Row(this.raw)
+      : rowId = _intOf(raw['rowId']) ?? 0,
+        turnId = raw['turnId']?.toString() ?? '',
+        kind = _rowKindOf(raw['kind']?.toString()),
+        sourceKind = raw['kind']?.toString() ?? '',
+        text = raw['text']?.toString() ?? '',
+        state = raw['state']?.toString() ?? raw['status']?.toString() ?? '',
+        toolName = raw['toolName']?.toString(),
+        toolCallId = raw['toolCallId']?.toString(),
+        inputText = raw['inputText']?.toString(),
+        outputText = _outputTextOf(raw['output']),
+        summaryText = raw['summaryText']?.toString(),
+        childSessionId = raw['childSessionId']?.toString(),
+        visible = raw['visibility'] == null || raw['visibility'] == 'visible';
+
+  final Map<String, dynamic> raw;
+  final int rowId;
+  final String turnId;
+  final V4RowKind kind;
+  final String sourceKind;
+  final String text;
+  final String state; // assistantText: streaming|complete|interrupted|failed；toolCall: status
+  final String? toolName;
+  final String? toolCallId;
+  final String? inputText;
+
+  /// toolCall.output.text（d_：{text, display?, truncated?}）。
+  final String? outputText;
+  final String? summaryText;
+  final String? childSessionId;
+  final bool visible;
+
+  static String? _outputTextOf(Object? o) {
+    if (o is Map<String, dynamic>) {
+      return o['text']?.toString();
+    }
+    return null;
+  }
+
+  static int? _intOf(Object? v) => v is int ? v : (v is num ? v.toInt() : null);
+}
+
+/// snapshot 结构化投影（只取移动端渲染所需；raw 保留全量）。
+class V4Snapshot {
+  V4Snapshot(this.raw)
+      : sessionId = raw['sessionId']?.toString() ?? '',
+        logEpoch = raw['logEpoch']?.toString() ?? '',
+        seq = _intOf(raw['seq']) ?? 0,
+        revision = _intOf(raw['revision']) ?? 0,
+        rowsWindow = [
+          for (final r in (raw['rows'] as Map<String, dynamic>?)?['window'] as List? ?? [])
+            if (r is Map<String, dynamic>) V4Row(r),
+        ],
+        totalRows = _intOf((raw['rows'] as Map<String, dynamic>?)?['totalCount']) ?? 0;
+  final Map<String, dynamic> raw;
+  final String sessionId;
+  final String logEpoch;
+  final int seq;
+  final int revision;
+  final List<V4Row> rowsWindow;
+  final int totalRows;
+
+  /// config：{provider, model, thought, thoughtLevels, ...}（§11）。
+  Map<String, dynamic>? get config =>
+      raw['config'] as Map<String, dynamic>?;
+
+  /// usage.contextWindow.{usedTokens,maxTokens}（§12 油表）。
+  ({int used, int max})? get contextUsage {
+    final cw = (raw['usage'] as Map<String, dynamic>?)?['contextWindow'];
+    if (cw is Map<String, dynamic>) {
+      return (
+        used: _intOf(cw['usedTokens']) ?? 0,
+        max: _intOf(cw['maxTokens']) ?? 0,
+      );
+    }
+    return null;
+  }
+
+  /// pendingInteractions（§13）原样列表（审批/提问投影在 app 适配器做）。
+  List<Map<String, dynamic>> get pendingInteractions =>
+      (raw['pendingInteractions'] as List?)
+          ?.whereType<Map<String, dynamic>>()
+          .toList() ??
+      const [];
+
+  /// backgroundWorks（后台任务面板）。
+  List<Map<String, dynamic>> get backgroundWorks =>
+      (raw['backgroundWorks'] as List?)
+          ?.whereType<Map<String, dynamic>>()
+          .toList() ??
+      const [];
+
+  /// subagents（子智能体只读入口）。
+  Map<String, dynamic>? get subagents => raw['subagents'] as Map<String, dynamic>?;
+
+  /// queue（消息队列）。
+  Map<String, dynamic>? get queue => raw['queue'] as Map<String, dynamic>?;
+
+  /// control（phase/canStop/stopState）。
+  Map<String, dynamic>? get control => raw['control'] as Map<String, dynamic>?;
+
+  static int? _intOf(Object? v) => v is int ? v : (v is num ? v.toInt() : null);
+}
+
+/// delta op 枚举（§7 uJ 全集；未知 op 只记录不崩溃）。
+enum V4DeltaOp {
+  rowAppended,
+  rowUpserted,
+  rowRemoved,
+  rowDelta,
+  stateUpdated,
+  pluginUiResourceUpdated,
+  pluginUiResourceListChanged,
+  pluginUiInstanceClosed,
+  pluginUiAppToolCall,
+  workflowRunUpdated,
+  workflowRunRemoved,
+  unknown,
+}
+
+V4DeltaOp _deltaOpOf(String? op) => switch (op) {
+        'row.appended' => V4DeltaOp.rowAppended,
+        'row.upserted' => V4DeltaOp.rowUpserted,
+        'row.removed' => V4DeltaOp.rowRemoved,
+        'row.delta' => V4DeltaOp.rowDelta,
+        'state.updated' => V4DeltaOp.stateUpdated,
+        'pluginUi.resourceUpdated' => V4DeltaOp.pluginUiResourceUpdated,
+        'pluginUi.resourceListChanged' => V4DeltaOp.pluginUiResourceListChanged,
+        'pluginUi.instanceClosed' => V4DeltaOp.pluginUiInstanceClosed,
+        'pluginUi.appToolCall' => V4DeltaOp.pluginUiAppToolCall,
+        'workflowRun.updated' => V4DeltaOp.workflowRunUpdated,
+        'workflowRun.removed' => V4DeltaOp.workflowRunRemoved,
+        _ => V4DeltaOp.unknown,
+      };
+
+/// delta 投影。
+class V4Delta {
+  V4Delta(this.raw)
+      : op = _deltaOpOf(raw['op']?.toString()),
+        row = raw['row'] is Map<String, dynamic> ? V4Row(raw['row'] as Map<String, dynamic>) : null,
+        fromRowId = _intOf(raw['fromRowId']),
+        deltaRowId = _intOf(raw['rowId']),
+        path = raw['path']?.toString(),
+        append = raw['append']?.toString();
+  final Map<String, dynamic> raw;
+  final V4DeltaOp op;
+  final V4Row? row;
+  final int? fromRowId;
+  final int? deltaRowId;
+
+  /// row.delta 的 path ∈ {text, inputText, output.text, summaryText}（KH）。
+  final String? path;
+  final String? append;
+
+  /// state.updated patch。
+  Map<String, dynamic>? get patch =>
+      raw['patch'] as Map<String, dynamic>?;
+
+  static int? _intOf(Object? v) => v is int ? v : (v is num ? v.toInt() : null);
+}
+
+// ---------------- sessions-index（§5.3） ----------------
+
+/// session 条目投影（PI）。
+class V4SessionEntry {
+  V4SessionEntry(this.raw)
+      : sessionId = raw['sessionId']?.toString() ?? '',
+        workspaceId = raw['workspaceId']?.toString() ?? '',
+        title = raw['title']?.toString() ?? '',
+        phase = raw['phase']?.toString() ?? '',
+        lastOutcome = raw['lastOutcome']?.toString(),
+        sessionEnded = raw['sessionEnded'] == true,
+        hasBackgroundWork = raw['hasBackgroundWork'] == true,
+        lastActivityAt = _ms(raw['lastActivityAt']),
+        lastAssistantPreview = raw['lastAssistantPreview']?.toString(),
+        parentSessionId = raw['parentSessionId']?.toString();
+
+  final Map<String, dynamic> raw;
+  final String sessionId;
+  final String workspaceId;
+  final String title;
+  final String phase; // draft|prewarming|running|completedSuccess|completedInterrupted|error
+  final String? lastOutcome;
+  final bool sessionEnded;
+  final bool hasBackgroundWork;
+  final DateTime? lastActivityAt;
+  final String? lastAssistantPreview;
+  final String? parentSessionId;
+
+  bool get running => phase == 'running' || phase == 'prewarming';
+  bool get waitingApproval => raw['pendingInteraction'] != null;
+
+  static DateTime? _ms(Object? v) =>
+      v is num && v > 0 ? DateTime.fromMillisecondsSinceEpoch(v.toInt()) : null;
+}
+
+/// sessions-index 帧投影（nle/ole）。
+class V4SessionsIndexFrame {
+  V4SessionsIndexFrame(this.raw);
+
+  final Map<String, dynamic> raw;
+
+  bool get isSnapshot =>
+      (raw['payload'] as Map<String, dynamic>?)?['kind'] == 'snapshot';
+
+  List<V4SessionEntry> get sessions {
+    final p = raw['payload'] as Map<String, dynamic>?;
+    final s = p?['snapshot'] is Map<String, dynamic>
+        ? (p!['snapshot'] as Map<String, dynamic>)['sessions']
+        : null;
+    return s is List
+        ? s.whereType<Map<String, dynamic>>().map(V4SessionEntry.new).toList()
+        : <V4SessionEntry>[];
+  }
+
+  /// delta：session.upserted / session.removed。
+  (String op, V4SessionEntry? upserted, String? removedId)? get delta {
+    final p = raw['payload'] as Map<String, dynamic>?;
+    final d = p?['deltas'];
+    if (d is! List || d.isEmpty) return null;
+    final first = d.whereType<Map<String, dynamic>>().firstOrNull;
+    if (first == null) return null;
+    final op = first['op']?.toString() ?? '';
+    if (op == 'session.upserted' && first['session'] is Map<String, dynamic>) {
+      return (op, V4SessionEntry(first['session'] as Map<String, dynamic>), null);
+    }
+    if (op == 'session.removed') {
+      return (op, null, first['sessionId']?.toString());
+    }
+    return (op, null, null);
+  }
+}
+
+extension _FirstOrNullX<T> on Iterable<T> {
+  T? get firstOrNull => isEmpty ? null : first;
+}
+
+// ---------------- pendingInteractions → 审批投影 ----------------
+
+/// 交互种类（§13 oj）。
+enum V4InteractionKind { permission, userInput, workspaceHookReview, pluginInstall, unknown }
+
+class V4Interaction {
+  V4Interaction(this.raw)
+      : interactionId = raw['interactionId']?.toString() ?? '',
+        kind = switch (raw['kind']?.toString()) {
+          'permission' => V4InteractionKind.permission,
+          'userInput' => V4InteractionKind.userInput,
+          'workspaceHookReview' => V4InteractionKind.workspaceHookReview,
+          'pluginInstall' => V4InteractionKind.pluginInstall,
+          _ => V4InteractionKind.unknown,
+        };
+
+  final Map<String, dynamic> raw;
+  final String interactionId;
+  final V4InteractionKind kind;
+
+  /// permission payload：{toolCallId, toolName, summary, options:[{optionId,label?,kind?}], fullAccessOption?}
+  String? get toolName {
+    final p = raw['payload'] as Map<String, dynamic>?;
+    return p?['toolName']?.toString();
+  }
+
+  String? get summary {
+    final p = raw['payload'] as Map<String, dynamic>?;
+    return p?['summary']?.toString();
+  }
+
+  String? get prompt {
+    final p = raw['payload'] as Map<String, dynamic>?;
+    return p?['prompt']?.toString();
+  }
+
+  bool get freeText {
+    final p = raw['payload'] as Map<String, dynamic>?;
+    return p?['freeText'] == true;
+  }
+
+  /// options：permission 与 userInput 共用 {optionId, label?} 形状。
+  List<({String optionId, String label})> get options {
+    final p = raw['payload'] as Map<String, dynamic>?;
+    final opts = p?['options'];
+    final out = <({String optionId, String label})>[];
+    if (opts is List) {
+      for (final o in opts) {
+        if (o is Map<String, dynamic>) {
+          final id = o['optionId']?.toString() ?? '';
+          if (id.isNotEmpty) {
+            out.add((optionId: id, label: o['label']?.toString() ?? id));
+          }
+        }
+      }
+    }
+    return out;
+  }
+}
