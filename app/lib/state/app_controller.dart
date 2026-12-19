@@ -9,6 +9,7 @@ import '../adapters/dsh_adapter.dart';
 import '../adapters/zcode_adapter.dart';
 import '../guard/guard_controller.dart';
 import '../vault/secure_vault.dart';
+import '../vcp/vcp_bridge_client.dart';
 
 /// 应用根控制器 —— 装配保险库、设备元数据册、适配器注册表、守听服务。
 class AppController extends ChangeNotifier {
@@ -27,6 +28,14 @@ class AppController extends ChangeNotifier {
   bool _loadingSessions = false;
   String? _snackbar;
   String? _bridgeUrlOverride;
+  String? _bridgeToken;
+
+  /// VCP 黑海岸桥客户端（legacy WebView 壳的 Flutter 数据面）。
+  /// URL/token 在 init 时装配；token 走加密保险库。
+  late final VcpBridgeClient vcp = VcpBridgeClient(
+    baseUrlProvider: () => bridgeBaseUrl,
+    tokenProvider: () => _bridgeToken,
+  );
 
   List<PairedDevice> get devices => _devices;
   List<AgentSessionSummary> get sessions => _sessions;
@@ -34,6 +43,24 @@ class AppController extends ChangeNotifier {
   String? get snackbar => _snackbar;
   bool get vaultAvailable => true;
   String? get bridgeUrlOverride => _bridgeUrlOverride;
+
+  /// 桥 base URL：设置覆盖优先，否则从 DSH 主机派生（legacy :7777 同主机规则）。
+  String? get bridgeBaseUrl {
+    final o = _bridgeUrlOverride;
+    if (o != null && o.isNotEmpty) {
+      // 覆盖值可能是完整 SSE URL（…/api/events），截到 origin
+      final u = Uri.tryParse(o);
+      if (u != null && u.host.isNotEmpty && u.path.endsWith('/api/events')) {
+        return u.origin;
+      }
+      return o;
+    }
+    return GuardController.deriveBridgeUrl(_dshBaseUrl)?.replaceFirst(
+        RegExp(r'/api/events$'), '');
+  }
+
+  /// 桥鉴权 token（skweb.config.json token 非空时需要；加密存储）。
+  String? get bridgeToken => _bridgeToken;
 
   StreamSubscription<AgentEvent>? _eventSub;
   StreamSubscription<GuardEvent>? _guardSub;
@@ -45,6 +72,8 @@ class AppController extends ChangeNotifier {
     deviceMeta = DeviceMetaStore(prefs);
     _devices = await deviceMeta.load();
     _bridgeUrlOverride = prefs.getString('guard.bridgeUrlOverride');
+    // 桥 token 是凭据 → 加密册（legacy 时代桥 token 为空免鉴权，收紧后手机侧需带）
+    _bridgeToken = await vault.readSecret('bridge', 'token');
     await dsh.init(vault, ConsoleAdapterLog());
     registry.register(dsh);
     await zcode.init(vault, ConsoleAdapterLog());
@@ -147,6 +176,18 @@ class AppController extends ChangeNotifier {
     await _prefs?.setString('guard.bridgeUrlOverride', _bridgeUrlOverride ?? '');
     await guard.stop();
     await _maybeStartGuard();
+    notifyListeners();
+  }
+
+  /// 设置页：桥鉴权 token（空 = 清除；密文落保险库 bridge 命名空间）。
+  Future<void> setBridgeToken(String? value) async {
+    final t = (value?.trim().isEmpty ?? true) ? null : value!.trim();
+    _bridgeToken = t;
+    if (t == null) {
+      await vault.deleteSecret('bridge', 'token');
+    } else {
+      await vault.writeSecret('bridge', 'token', t);
+    }
     notifyListeners();
   }
 

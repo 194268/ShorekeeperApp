@@ -6,6 +6,7 @@ import '../../theme/glass.dart';
 import '../../theme/wave_backdrop.dart';
 import 'chat_page.dart';
 import 'settings_page.dart';
+import 'vcp_page.dart';
 
 /// 主页 —— 连接状态面板 + 统一会话列表（三平台合并，来源角标）。
 class HomePage extends StatefulWidget {
@@ -56,6 +57,14 @@ class _HomePageState extends State<HomePage> {
         appBar: AppBar(
           title: Text('守岸人', style: theme.textTheme.titleLarge),
           actions: [
+            // 守岸人本体交流（legacy WebView 海岸的 Flutter 化入口）
+            IconButton(
+              tooltip: '守岸人交流',
+              icon: const Icon(Icons.forum_outlined),
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(
+                builder: (_) => VcpPage(controller: controller),
+              )),
+            ),
             IconButton(
               icon: const Icon(Icons.refresh),
               onPressed: controller.refreshSessions,

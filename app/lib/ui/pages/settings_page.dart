@@ -125,6 +125,7 @@ class _GuardCard extends StatefulWidget {
 
 class _GuardCardState extends State<_GuardCard> {
   final _urlCtrl = TextEditingController();
+  final _tokenCtrl = TextEditingController();
   bool? _probeOk;
   bool _probing = false;
 
@@ -132,6 +133,7 @@ class _GuardCardState extends State<_GuardCard> {
   void initState() {
     super.initState();
     _urlCtrl.text = widget.controller.bridgeUrlOverride ?? '';
+    _tokenCtrl.text = widget.controller.bridgeToken ?? '';
   }
 
   @override
@@ -185,6 +187,16 @@ class _GuardCardState extends State<_GuardCard> {
             onSubmitted: (_) => _save(),
           ),
           const SizedBox(height: 10),
+          TextField(
+            controller: _tokenCtrl,
+            obscureText: true,
+            decoration: const InputDecoration(
+              hintText: 'skweb.config.json token 非空时填写（加密存储）',
+              labelText: '桥鉴权 token（可选）',
+            ),
+            onSubmitted: (_) => _save(),
+          ),
+          const SizedBox(height: 10),
           Row(
             children: [
               OutlinedButton.icon(
@@ -223,6 +235,7 @@ class _GuardCardState extends State<_GuardCard> {
 
   Future<void> _save() async {
     await _controller.setBridgeUrlOverride(_urlCtrl.text);
+    await _controller.setBridgeToken(_tokenCtrl.text);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('桥地址已保存，守听服务已重启')));
