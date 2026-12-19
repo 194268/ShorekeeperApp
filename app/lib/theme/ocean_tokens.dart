@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:shorekeeper_core/shorekeeper_core.dart' as core;
 
 /// 「数据流 / 海浪」主题色彩 Token（docs/phase0/06-ui-theme.md）。
 ///
@@ -91,4 +92,13 @@ extension OceanThemeX on ThemeData {
   double get glassPillFill => brightness == Brightness.light
       ? OceanTokens.glassPillFillLight
       : OceanTokens.glassPillFillDark;
+
+  /// 平台角标色（core 枚举 → 色板）。
+  Color platformAccent(core.AgentPlatform p) => OceanTokens.platformColor(
+      switch (p) {
+        core.AgentPlatform.dsh => AgentPlatformLike.dsh,
+        core.AgentPlatform.zcode => AgentPlatformLike.zcode,
+        core.AgentPlatform.antigravity => AgentPlatformLike.antigravity,
+      },
+      brightness);
 }
