@@ -56,6 +56,7 @@ class _HomePageState extends State<HomePage> {
         backgroundColor: Colors.transparent,
         appBar: AppBar(
           title: Text('守岸人', style: theme.textTheme.titleLarge),
+          leading: _TailscaleButton(controller: controller),
           actions: [
             // 守岸人本体交流（legacy WebView 海岸的 Flutter 化入口）
             IconButton(
@@ -250,6 +251,34 @@ class _HomePageState extends State<HomePage> {
     if (d.inMinutes < 60) return '${d.inMinutes} 分钟前';
     if (d.inHours < 24) return '${d.inHours} 小时前';
     return '${d.inDays} 天前';
+  }
+}
+
+/// Tailscale 跳转按钮 —— legacy MainActivity 引导页同款行为：
+/// 双发行版探测（官方/Play com.tailscale.ipn / F-Droid io.tailscale.ipn）并拉起。
+class _TailscaleButton extends StatelessWidget {
+  const _TailscaleButton({required this.controller});
+
+  final AppController controller;
+
+  Future<void> _launch(BuildContext context) async {
+    final r = await controller.guard.launchTailscale();
+    if (!context.mounted) return;
+    final msg = r.startsWith('launched:')
+        ? '已拉起 Tailscale，连接后回到守岸人'
+        : '未检测到 Tailscale，请先安装';
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: '打开 Tailscale',
+      icon: const Icon(Icons.lan_outlined),
+      onPressed: () => _launch(context),
+    );
   }
 }
 
