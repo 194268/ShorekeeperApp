@@ -29,6 +29,7 @@ class AppController extends ChangeNotifier {
   String? _snackbar;
   String? _bridgeUrlOverride;
   String? _bridgeToken;
+  String? _dshLongTermUrl;
 
   /// VCP 黑海岸桥客户端（legacy WebView 壳的 Flutter 数据面）。
   /// URL/token 在 init 时装配；token 走加密保险库。
@@ -62,6 +63,9 @@ class AppController extends ChangeNotifier {
   /// 桥鉴权 token（skweb.config.json token 非空时需要；加密存储）。
   String? get bridgeToken => _bridgeToken;
 
+  /// DSH 长期 URL（http://host:port/?token=… 整串加密；重启自动恢复链路的锚点）。
+  String? get dshLongTermUrl => _dshLongTermUrl;
+
   StreamSubscription<AgentEvent>? _eventSub;
   StreamSubscription<GuardEvent>? _guardSub;
   SharedPreferences? _prefs;
@@ -74,6 +78,7 @@ class AppController extends ChangeNotifier {
     _bridgeUrlOverride = prefs.getString('guard.bridgeUrlOverride');
     // 桥 token 是凭据 → 加密册（legacy 时代桥 token 为空免鉴权，收紧后手机侧需带）
     _bridgeToken = await vault.readSecret('bridge', 'token');
+    _dshLongTermUrl = await vault.readSecret('dsh-longterm', 'url');
     await dsh.init(vault, ConsoleAdapterLog());
     registry.register(dsh);
     await zcode.init(vault, ConsoleAdapterLog());
@@ -133,6 +138,26 @@ class AppController extends ChangeNotifier {
     return r;
   }
 
+  /// 设置页：保存/清除 DSH 长期 URL（Tailscale 直连形态，加密持久化）。
+  Future<void> setDshLongTermUrl(String? url) async {
+    await dsh.setLongTermUrl(url);
+    _dshLongTermUrl =
+        (url?.trim().isEmpty ?? true) ? null : url!.trim();
+    notifyListeners();
+  }
+
+  /// 立即用长期 URL 连接 DSH（成功 = 会话列表 + 守听自动拉起）。
+  Future<AuthResult> connectDshLongTerm() async {
+    final r = await dsh.connectViaLongTermUrl();
+    if (r.ok) {
+      await refreshSessions();
+      _devices = await deviceMeta.load();
+      await _maybeStartGuard();
+    }
+    notifyListeners();
+    return r;
+  }
+
   Future<AuthResult> loginZcode(Uri url, {String? label}) async {
     final r = await zcode.loginFromUrl(url, label: label);
     if (r.ok) {
@@ -154,6 +179,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> logoutDsh() async {
     await dsh.logout(wipeCredentials: true);
+    await dsh.setLongTermUrl(null);
+    _dshLongTermUrl = null;
     await guard.stop();
     _sessions = [];
     notifyListeners();

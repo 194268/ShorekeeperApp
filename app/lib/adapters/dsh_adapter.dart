@@ -32,6 +32,9 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
 
   static const _namespacePrefix = 'dsh';
 
+  /// 长期 URL 命名空间（注意：不带 `dsh/` 前缀，避免被设备凭据扫描误认）。
+  static const _longTermNs = 'dsh-longterm';
+
   @override
   AgentPlatform get platform => AgentPlatform.dsh;
 
@@ -75,6 +78,17 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
     }
     _setStatus(const AdapterStatus(auth: AuthState.authenticating, link: LinkState.connecting,
         detail: '正在用 token 登录…'));
+    final r = await _connectWithLaunch(launch, label: label);
+    // 成功登录时把该 URL 升级为长期 URL（若尚未设置）——重启后 cookie 失效可自动重登
+    if (r.ok && await _readLongTermUrl() == null) {
+      await _writeLongTermUrl(url.toString());
+    }
+    return r;
+  }
+
+  /// 连接核心（登录与长期 URL 重登共用）。
+  Future<AuthResult> _connectWithLaunch(DshLaunchUrl launch,
+      {String? label, bool viaLongTerm = false}) async {
     try {
       final client = _client ??= DshClient(
           config: DshClientConfig(baseUrl: launch.base));
@@ -91,7 +105,9 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
         auth: AuthState.authenticated,
         link: LinkState.connected,
         lastConnectedAt: DateTime.now(),
-        detail: '已连接 ${launch.authority}',
+        detail: viaLongTerm
+            ? '已通过长期 URL 重连 ${launch.authority}'
+            : '已连接 ${launch.authority}',
       ));
       return AuthResult(true,
           device: PairedDevice(
@@ -122,6 +138,47 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
     await vault.writeSecret('$_namespacePrefix/$_deviceId', 'cookieValue', client.auth!.cookieValue);
   }
 
+  // ---- 长期 URL（含 token，整串加密落保险库；重启 cookie 失效时自动重登） ----
+
+  Future<String?> _readLongTermUrl() async =>
+      _vault?.readSecret(_longTermNs, 'url');
+
+  Future<void> _writeLongTermUrl(String url) async =>
+      _vault?.writeSecret(_longTermNs, 'url', url);
+
+  /// 设置页入口：显式更新/清除长期 URL（null = 清除）。
+  Future<void> setLongTermUrl(String? url) async {
+    final vault = _vault;
+    if (vault == null) return;
+    final t = url?.trim();
+    if (t == null || t.isEmpty) {
+      await vault.deleteSecret(_longTermNs, 'url');
+      return;
+    }
+    await vault.writeSecret(_longTermNs, 'url', t);
+  }
+
+  /// 当前长期 URL（设置页回显；密文读取）。
+  Future<String?> get longTermUrl => _readLongTermUrl();
+
+  /// 用长期 URL 立即连接（Tailscale 直连形态，如 http://100.102.28.66:3081/?token=…）。
+  Future<AuthResult> connectViaLongTermUrl() async {
+    final lt = await _readLongTermUrl();
+    if (lt == null || lt.isEmpty) {
+      return const AuthResult(false, error: '尚未设置长期 URL');
+    }
+    final launch = DshLaunchUrl.tryParse(lt);
+    if (launch == null) {
+      return const AuthResult(false,
+          error: '长期 URL 缺 token 参数（需 http://host:port/?token=…）');
+    }
+    _setStatus(const AdapterStatus(
+        auth: AuthState.authenticating,
+        link: LinkState.connecting,
+        detail: '正在通过长期 URL 连接…'));
+    return _connectWithLaunch(launch, viaLongTerm: true);
+  }
+
   @override
   Future<void> restoreOnBoot() async {
     final vault = _vault;
@@ -149,9 +206,16 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
       await client.connectStreams();
       final ok = await client.probe();
       if (!ok) {
-        // cookie 可能过期（30 天）或引擎换代 —— 引导重新登录
+        // cookie 可能过期（30 天）或引擎换代 —— 先试长期 URL 自动重登
+        final lt = await _readLongTermUrl();
+        final launch = lt == null ? null : DshLaunchUrl.tryParse(lt);
+        if (launch != null) {
+          _logLine('cookie expired → long-term URL relogin');
+          final r = await _connectWithLaunch(launch, viaLongTerm: true);
+          if (r.ok) return;
+        }
         _setStatus(const AdapterStatus(auth: AuthState.expired, link: LinkState.disconnected,
-            detail: '登录态已失效，请重新粘贴启动 URL'));
+            detail: '登录态已失效，请重新粘贴启动 URL 或更新长期 URL'));
         return;
       }
       _wireEventStreams();

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:shorekeeper_core/shorekeeper_core.dart';
 
 import '../../state/app_controller.dart';
 import '../../theme/glass.dart';
@@ -88,6 +89,8 @@ class SettingsPage extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 16),
+              _DshLongTermCard(controller: controller),
+              const SizedBox(height: 16),
               _GuardCard(controller: controller),
               const SizedBox(height: 16),
   GlassCard(
@@ -108,6 +111,115 @@ class SettingsPage extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// DSH 长期 URL 卡 —— Tailscale 直连形态持久化：填一次，重启自动恢复。
+class _DshLongTermCard extends StatefulWidget {
+  const _DshLongTermCard({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_DshLongTermCard> createState() => _DshLongTermCardState();
+}
+
+class _DshLongTermCardState extends State<_DshLongTermCard> {
+  final _ctrl = TextEditingController();
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.text = widget.controller.dshLongTermUrl ?? '';
+  }
+
+  AppController get _c => widget.controller;
+
+  Future<void> _save() async {
+    await _c.setDshLongTermUrl(_ctrl.text);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('长期 URL 已加密保存（重启自动恢复）')));
+    }
+  }
+
+  Future<void> _connectNow() async {
+    setState(() => _busy = true);
+    await _c.setDshLongTermUrl(_ctrl.text);
+    final r = await _c.connectDshLongTerm();
+    if (mounted) {
+      setState(() => _busy = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(r.ok ? 'DSH 已连接（长期 URL）' : '连接失败：${r.error}')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final connected = _c.dsh.status.value.link == LinkState.connected;
+    return GlassCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.sailing, size: 18, color: theme.oceanAccent),
+              const SizedBox(width: 8),
+              Text('DSH 长期 URL', style: theme.textTheme.titleMedium),
+              const Spacer(),
+              StatusPill(
+                state: connected ? 'connected' : 'disconnected',
+                label: connected ? '已连接' : '未连接',
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '填 Tailscale 直连地址即可长期使用（如 http://100.102.28.66:3081/?token=…）。'
+            '整串含 token 加密存储；重启后 cookie 失效时自动用它重登，无需重复粘贴。',
+            style: theme.textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _ctrl,
+            keyboardType: TextInputType.url,
+            maxLines: 2,
+            minLines: 1,
+            decoration: const InputDecoration(
+              hintText: 'http://100.102.28.66:3081/?token=…',
+              labelText: '长期 URL',
+            ),
+            onSubmitted: (_) => _save(),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              FilledButton.icon(
+                onPressed: _busy ? null : _connectNow,
+                icon: _busy
+                    ? const SizedBox(
+                        width: 14, height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.sailing, size: 18),
+                label: const Text('立即连接'),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton(onPressed: _save, child: const Text('保存')),
+              const Spacer(),
+              TextButton(
+                onPressed: () async {
+                  await _c.setDshLongTermUrl(null);
+                  if (mounted) _ctrl.clear();
+                },
+                child: const Text('清除'),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

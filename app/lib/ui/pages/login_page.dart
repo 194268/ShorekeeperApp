@@ -20,6 +20,13 @@ class _LoginPageState extends State<LoginPage> {
   bool _busy = false;
   String? _error;
 
+  @override
+  void initState() {
+    super.initState();
+    // DSH 入口默认使用长期 URL（设置页可改；无则留空提示粘贴）
+    _urlCtrl.text = widget.controller.dshLongTermUrl ?? '';
+  }
+
   Future<void> _login() async {
     final raw = _urlCtrl.text.trim();
     if (raw.isEmpty) return;
