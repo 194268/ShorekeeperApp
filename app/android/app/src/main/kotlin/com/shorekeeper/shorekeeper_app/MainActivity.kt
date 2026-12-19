@@ -86,6 +86,20 @@ class MainActivity : FlutterActivity() {
                         }.start()
                     }
                     "launchTailscale" -> result.success(launchTailscale())
+                    // Antigravity 登录/工作台：Custom Tabs 外部浏览器（Chrome Cookie 全局共享）
+                    "launchCustomTab" -> {
+                        val url = call.argument<String>("url") ?: ""
+                        if (url.isEmpty()) {
+                            result.error("bad_args", "url required", null)
+                        } else {
+                            try {
+                                launchCustomTab(url)
+                                result.success("launched")
+                            } catch (e: Exception) {
+                                result.error("launch_failed", e.message, null)
+                            }
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -113,6 +127,17 @@ class MainActivity : FlutterActivity() {
         } catch (e: Exception) {
             false
         }
+    }
+
+    // ---------- Custom Tabs（Antigravity 登录/工作台） ----------
+
+    /** 打开 Custom Tabs；无浏览器时抛 ActivityNotFoundException 由调用方转错误。 */
+    private fun launchCustomTab(url: String) {
+        val intent = androidx.browser.customtabs.CustomTabsIntent.Builder()
+            .setShowTitle(true)
+            .build()
+        intent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        intent.launchUrl(this, android.net.Uri.parse(url))
     }
 
     // ---------- Tailscale 拉起（legacy launchTailscale 同款） ----------

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
 
@@ -85,6 +86,8 @@ class AppController extends ChangeNotifier {
     registry.register(zcode);
     await antigravity.init(vault, ConsoleAdapterLog());
     registry.register(antigravity);
+    // AG 主路径：Custom Tabs 外部浏览器（原生 launchCustomTab 通道）
+    antigravity.customTabsLauncher = _launchCustomTabs;
     _eventSub = registry.events.listen((e) {
       if (e is ApprovalRequestEvent) {
         _snackbar = '审批请求：${e.title}';
@@ -156,6 +159,20 @@ class AppController extends ChangeNotifier {
     }
     notifyListeners();
     return r;
+  }
+
+  static const _guardChannel = MethodChannel('shorekeeper/guard');
+
+  /// AG Custom Tabs 启动器（原生 launchCustomTab；平台不可用时明确报错不挂死）。
+  Future<AuthResult> _launchCustomTabs(Uri url) async {
+    try {
+      await _guardChannel.invokeMethod('launchCustomTab', {'url': url.toString()});
+      return const AuthResult(true);
+    } on MissingPluginException {
+      return const AuthResult(false, error: '平台通道不可用（测试/host 环境）');
+    } on PlatformException catch (e) {
+      return AuthResult(false, error: 'Custom Tabs 打开失败：${e.message ?? e.code}');
+    }
   }
 
   Future<AuthResult> loginZcode(Uri url, {String? label}) async {

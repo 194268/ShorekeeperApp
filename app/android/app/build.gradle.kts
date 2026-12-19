@@ -71,3 +71,8 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // Antigravity 登录主路径：Custom Tabs（docs/phase0/05 —— 纯 WebView 承载 Google OAuth 不可行）
+    implementation("androidx.browser:browser:1.8.0")
+}
