@@ -46,3 +46,7 @@ buildAuthorize: ...redirect_uri:t,response_type:`code`,client_id:this.config.cli
 - antigravity.google.com 本网络不可达（connect 失败，000）——AG 现场抓包在当前网络环境不可行，记录为环境阻塞。
 - 桌面端的 `startOAuthWithPolling` 走 Electron IPC deep link（`oauthService=Gu.toService(e.getChannel(...))`），
   非公开 HTTP 端点，移动端不可复用。
+
+## 复测记录（2026-12-21）
+
+`tool/zcode_live_probe.dart bootstrap`：JWT 有效（255 字符 2 dots）→ terminal token 获取 ✅ → relay WSS 连接 ✅ → auth_ack ✅，但 `pair_status=waiting` → 45s 观察 → `KICKED`。与上批一致：**同一配对已有其他终端在线**（浏览器网页远控或手机 Zemote），需关闭其他远控页面后从桌面端重新生成配对再测。已通部分（token/WS/auth）不受影响。
