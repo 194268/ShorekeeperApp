@@ -467,9 +467,6 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
     _followSubs[sessionId] = client.followSession(sessionId).listen((value) {
       _onFollowValue(sessionId, value);
     }, onError: (Object e) => _logLine('follow error: $e'));
-    _followSubs['$sessionId#control'] = client.followControl(sessionId).listen((value) {
-      _logLine('control frame: ${_stringify(value).substring(0, 200)}');
-    }, onError: (Object e) => _logLine('control error: $e'));
   }
 
   /// follow 帧投影：snapshot 开场 + event 帧。
@@ -523,7 +520,6 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
   @override
   Future<void> closeSession(String sessionId) async {
     await _followSubs.remove(sessionId)?.cancel();
-    await _followSubs.remove('$sessionId#control')?.cancel();
   }
 
   @override
@@ -581,11 +577,39 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
         result: decision.optionId == 'always' ? {'policy': 'always'} : null);
   }
 
+  /// 结构化问答（schema 源码级确认）：批次须点名该 callId 的每个问题。
+  /// 问题清单来自 `session/projections` → `values.userQuestions.active`；自由文本落在 `custom`。
   @override
   Future<void> answerQuestion(String requestId, String text) async {
     final client = _client;
     if (client == null) return;
-    await client.answerQuestion(requestId, text);
+    final sessionId = _currentSessionId;
+    if (sessionId == null) throw StateError('没有打开的会话，无法回答问题');
+    final proj = await client.projections(sessionId);
+    final values = proj?['values'];
+    final uq = values is Map<String, dynamic> ? values['userQuestions'] : null;
+    final active = uq is Map<String, dynamic> ? uq['active'] : null;
+    Map<String, dynamic>? batch;
+    if (active is List) {
+      for (final a in active) {
+        if (a is Map<String, dynamic> && a['callId'] == requestId) {
+          batch = a;
+          break;
+        }
+      }
+    }
+    final questions = batch?['questions'];
+    if (questions is! List || questions.isEmpty) {
+      throw StateError('该问题已不在等待状态（或尚未同步到本机）');
+    }
+    await client.answerUserQuestions(requestId, [
+      for (final q in questions)
+        {
+          'id': q['id']?.toString() ?? '',
+          'selected': const <String>[],
+          'custom': text,
+        },
+    ]);
   }
 
   @override

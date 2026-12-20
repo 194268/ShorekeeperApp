@@ -12,6 +12,8 @@ export 'src/auth.dart';
 export 'src/client.dart';
 export 'src/events.dart';
 export 'src/launch_url.dart';
+export 'src/log_events.dart';
 export 'src/mux.dart';
 export 'src/models.dart';
+export 'src/parity_api.dart';
 export 'src/rpc.dart';

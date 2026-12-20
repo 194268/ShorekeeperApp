@@ -4,6 +4,8 @@ library;
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:http/http.dart' as http;
+
 import 'auth.dart';
 import 'events.dart';
 import 'launch_url.dart';
@@ -20,8 +22,9 @@ class DshClientConfig {
 }
 
 class DshClient {
-  DshClient({required DshClientConfig config})
-      : rpc = DshRpc(baseUrl: config.baseUrl),
+  /// [httpClient] 仅供测试注入（MockClient）；生产走默认 `http.Client`。
+  DshClient({required DshClientConfig config, http.Client? httpClient})
+      : rpc = DshRpc(baseUrl: config.baseUrl, client: httpClient),
         mux = DshMux(
           wsUrl: config.baseUrl
               .replace(scheme: config.baseUrl.scheme == 'https' ? 'wss' : 'ws',
@@ -190,14 +193,12 @@ class DshClient {
         },
       });
 
-  /// 实时控制基线（权限/队列/inbox 替换帧）。
-  Stream<Object?> followControl(String sessionId) => mux.open('session/control', {
-        'args': {
-          'request': {
-            'address': {'kind': 'session', 'sessionId': sessionId},
-          },
-        },
-      });
+  /// Host 级实时投影流（**无参**，schema 源码级确认）：
+  /// 首帧 `{type:"baseline", value:{projections:{<sessionId>:{asOfSeq, values{…}}}}}`，
+  /// 其后 `{type:"projection", sessionId, key, value, seq}` 单键替换帧。
+  /// values 含 title / inbox{next-turn,next-step} / todos / modelSelection / userQuestions /
+  /// tokenUsage / contextPressure 等 —— 会话列表实时态由此流驱动。
+  Stream<Object?> followControl() => mux.open('session/control', {'args': {}});
 
   /// waterfall 事件应答。
   Future<void> resolveEvent(String eventId, DshEventOutcome outcome,
@@ -217,23 +218,25 @@ class DshClient {
     }
   }
 
-  /// 用户问题自然语言回答。
-  Future<void> answerQuestion(String agentId, String text) async {
+  /// 用户问题回答（结构化批次；schema 源码级确认）：
+  /// `userQuestions/answer` 参数 = `{callId, answer:{answers:[{id, selected:[label…], custom?}]}}`，
+  /// 批次须对该 callId 的每个问题恰好答一次。问题清单取自
+  /// `session/projections` → `values.userQuestions.active[{callId, questions[{id, question, options?, multiSelect?}], state}]`。
+  Future<bool> answerUserQuestions(String callId, List<Map<String, dynamic>> answers) async {
     final r = await rpc.call('userQuestions/answer', {
-      'agent': agentId,
-      'text': text,
+      'callId': callId,
+      'answer': {'answers': answers},
     });
     if (!r.ok) {
       throw DshRpcException(r.message ?? 'userQuestions/answer failed',
           code: r.code, details: r.error);
     }
+    return r.value == true;
   }
 
-  /// 模型目录。
-  Future<Object?> modelCatalog(String sessionId) async {
-    final r = await rpc.call('session/modelCatalog', {
-      'request': {'sessionId': sessionId},
-    });
+  /// 模型目录（`session/modelCatalog` **无参**）。
+  Future<Object?> modelCatalog() async {
+    final r = await rpc.call('session/modelCatalog', {});
     if (!r.ok) throw DshRpcException(r.message ?? 'modelCatalog failed', code: r.code);
     return r.value;
   }
