@@ -31,6 +31,7 @@ class MainActivity : FlutterActivity() {
 
         // 双发行版防御：官方/Play = com.tailscale.ipn，F-Droid = io.tailscale.ipn
         private val TS_PACKAGES = arrayOf("com.tailscale.ipn", "io.tailscale.ipn")
+
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -103,11 +104,30 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        // 审批通知快捷操作：show/cancel 由 Dart 下发；respond 由通知广播回投
+        val approvalChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, ApprovalNotify.METHOD_CHANNEL)
+        ApprovalNotify.dartChannel = approvalChannel
+        approvalChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "show" -> {
+                    val args = call.arguments<Map<*, *>>() ?: emptyMap<Any, Any>()
+                    ApprovalNotify.show(this, args)
+                    result.success(true)
+                }
+                "cancel" -> {
+                    ApprovalNotify.cancel(this, call.argument<String>("requestId") ?: "")
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 
     override fun onDestroy() {
         // 引擎销毁后静态 sink 必须清空，防泄漏与跨引擎回调
         GuardService.eventSink = null
+        ApprovalNotify.dartChannel = null
         super.onDestroy()
     }
 

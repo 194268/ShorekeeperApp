@@ -157,6 +157,9 @@ class DshStore extends ChangeNotifier {
   String? notice;
   int noticeSeq = 0;
 
+  /// 待打开的会话（时空交汇处统一搜索的深链目标；连接建立后自动打开）。
+  String? pendingOpen;
+
   bool get connected {
     final c = _client;
     return c != null && c.hasAuth;
@@ -186,7 +189,15 @@ class DshStore extends ChangeNotifier {
     _wired = c;
     _subs.add(c.events.listen(_onEventFrame, onError: (Object e) => _log('events error: $e')));
     _ensureStreams(c);
-    unawaited(refreshSessions());
+    unawaited(() async {
+      await refreshSessions();
+      // 统一搜索深链：连接建立后自动进入目标会话
+      final target = pendingOpen;
+      if (target != null && rows.any((r) => r.sessionId == target)) {
+        pendingOpen = null;
+        await open(target);
+      }
+    }());
     unawaited(refreshCatalog());
   }
 

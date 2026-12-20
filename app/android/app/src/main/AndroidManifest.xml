@@ -44,6 +44,11 @@
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="dataSync"/>
+
+        <!-- 审批通知快捷操作：通知按钮 → 广播回投 Dart（ApprovalNotify） -->
+        <receiver
+            android:name=".ApprovalNotify$ApprovalReplyReceiver"
+            android:exported="false"/>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

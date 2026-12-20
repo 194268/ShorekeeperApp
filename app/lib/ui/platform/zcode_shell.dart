@@ -22,9 +22,12 @@ import '../portal_button.dart';
 /// 会话列表 / V4 流式行 / 工具卡 / 审批与提问 / 队列 / 模型与思考等级 /
 /// 子智能体 / 后台任务。
 class ZcodeShell extends StatefulWidget {
-  const ZcodeShell({super.key, required this.controller});
+  const ZcodeShell({super.key, required this.controller, this.initialSession});
 
   final AppController controller;
+
+  /// 统一搜索深链：登录态可用时直接打开的会话 id。
+  final String? initialSession;
 
   @override
   State<ZcodeShell> createState() => _ZcodeShellState();
@@ -39,6 +42,8 @@ class _ZcodeShellState extends State<ZcodeShell> {
   @override
   void initState() {
     super.initState();
+    _active = widget.initialSession;
+    if (_active != null) zc.openSession(_active!);
     _sub = zc.events.listen((e) {
       if (e is SessionStateEvent && e.status == SessionStatus.completed && mounted) {
         setState(() {}); // 行状态翻转（complete/interrupted）触发重绘

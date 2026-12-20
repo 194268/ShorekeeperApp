@@ -43,16 +43,37 @@ class _SelectorPageState extends State<SelectorPage> {
 
   void _onPageChanged(int i) => setState(() => _index = i);
 
-  Future<void> _enter(PlatformSkin skin) async {
+  Future<void> _enter(PlatformSkin skin, {AgentSessionSummary? session}) async {
     final context_ = context;
     switch (skin.id) {
       case PlatformId.dsh:
-        await pushPage(context_, DshShell(controller: widget.controller), motion: PageMotion.rise);
+        await pushPage(
+            context_,
+            DshShell(controller: widget.controller, initialSession: session?.sessionId),
+            motion: PageMotion.rise);
       case PlatformId.zcode:
-        await pushPage(context_, ZcodeShell(controller: widget.controller), motion: PageMotion.drift);
+        await pushPage(
+            context_,
+            ZcodeShell(controller: widget.controller, initialSession: session?.sessionId),
+            motion: PageMotion.drift);
       case PlatformId.ag:
         await pushPage(context_, AgShell(controller: widget.controller), motion: PageMotion.drop);
     }
+  }
+
+  Future<void> _unifiedSearch() async {
+    final hit = await showModalBottomSheet<AgentSessionSummary>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _UnifiedSearchSheet(controller: widget.controller),
+    );
+    if (hit == null || !mounted) return;
+    final skin = switch (hit.platform) {
+      AgentPlatform.dsh => PlatformSkin.dsh,
+      AgentPlatform.zcode => PlatformSkin.zcode,
+      AgentPlatform.antigravity => PlatformSkin.ag,
+    };
+    await _enter(skin, session: hit);
   }
 
   @override
@@ -84,7 +105,7 @@ class _SelectorPageState extends State<SelectorPage> {
                 const Spacer(flex: 1),
                 const _Hint(),
                 const SizedBox(height: 10),
-                _BottomBar(controller: widget.controller),
+                _BottomBar(controller: widget.controller, onSearch: _unifiedSearch),
                 const SizedBox(height: 8),
               ],
             ),
@@ -711,9 +732,10 @@ class _Hint extends StatelessWidget {
 }
 
 class _BottomBar extends StatelessWidget {
-  const _BottomBar({required this.controller});
+  const _BottomBar({required this.controller, required this.onSearch});
 
   final AppController controller;
+  final VoidCallback onSearch;
 
   @override
   Widget build(BuildContext context) {
@@ -734,6 +756,12 @@ class _BottomBar extends StatelessWidget {
                       ? '已拉起 Tailscale · 连上后回到守岸人'
                       : '未检测到 Tailscale，请先安装')));
           },
+        ),
+        const SizedBox(width: 10),
+        _MiniPill(
+          icon: Icons.manage_search_rounded,
+          label: '搜索',
+          onTap: onSearch,
         ),
         const SizedBox(width: 10),
         _MiniPill(
@@ -777,5 +805,163 @@ class _MiniPill extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 统一会话搜索（P2 遗留项收口）：跨平台合并列表 + 本地过滤 → 深链进入对应 Shell
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _UnifiedSearchSheet extends StatefulWidget {
+  const _UnifiedSearchSheet({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_UnifiedSearchSheet> createState() => _UnifiedSearchSheetState();
+}
+
+class _UnifiedSearchSheetState extends State<_UnifiedSearchSheet> {
+  String _q = '';
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.refreshSessions();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hits = _filter();
+    return Container(
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.7),
+      decoration: const BoxDecoration(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        color: Color(0xF70A1730),
+      ),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 44,
+            height: 4,
+            margin: const EdgeInsets.only(bottom: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(4),
+              color: Colors.white.withValues(alpha: 0.2),
+            ),
+          ),
+          TextField(
+            autofocus: true,
+            style: const TextStyle(color: Tech.ink, fontSize: 14),
+            decoration: InputDecoration(
+              hintText: '跨平台搜索会话…',
+              prefixIcon: const Icon(Icons.manage_search_rounded, size: 19),
+              isDense: true,
+              filled: true,
+              fillColor: Colors.white.withValues(alpha: 0.06),
+            ),
+            onChanged: (v) => setState(() => _q = v),
+          ),
+          const SizedBox(height: 8),
+          Flexible(
+            child: AnimatedBuilder(
+              animation: widget.controller,
+              builder: (context, _) {
+                if (widget.controller.loadingSessions && widget.controller.sessions.isEmpty) {
+                  return const Center(
+                    child: Padding(
+                      padding: EdgeInsets.all(24),
+                      child: SizedBox(width: 22, height: 22,
+                          child: CircularProgressIndicator(strokeWidth: 2)),
+                    ),
+                  );
+                }
+                return ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.only(bottom: 12),
+                  children: [
+                    for (final s in hits) _row(context, s),
+                    if (hits.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.all(18),
+                        child: Center(
+                          child: Text('没有匹配的会话',
+                              style: TextStyle(color: Tech.inkFaint, fontSize: 12.5)),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<AgentSessionSummary> _filter() {
+    final all = widget.controller.sessions.toList()
+      ..sort((a, b) => b.lastActiveAt.compareTo(a.lastActiveAt));
+    if (_q.trim().isEmpty) return all;
+    final lq = _q.trim().toLowerCase();
+    return all.where((s) =>
+        s.title.toLowerCase().contains(lq) ||
+        (s.subtitle ?? '').toLowerCase().contains(lq)).toList();
+  }
+
+  Widget _row(BuildContext context, AgentSessionSummary s) {
+    final skin = switch (s.platform) {
+      AgentPlatform.dsh => PlatformSkin.dsh,
+      AgentPlatform.zcode => PlatformSkin.zcode,
+      AgentPlatform.antigravity => PlatformSkin.ag,
+    };
+    return ListTile(
+      dense: true,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      leading: Container(
+        width: 30,
+        height: 30,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: skin.primary.withValues(alpha: 0.16),
+          border: Border.all(color: skin.primary.withValues(alpha: 0.5), width: 0.8),
+        ),
+        child: Text(skin.title.isEmpty ? '?' : skin.title[0],
+            style: TextStyle(color: skin.accent, fontSize: 12, fontWeight: FontWeight.w800)),
+      ),
+      title: Text(s.title.isEmpty ? '未命名' : s.title,
+          maxLines: 1, overflow: TextOverflow.ellipsis,
+          style: const TextStyle(color: Tech.ink, fontSize: 13.5)),
+      subtitle: Text(
+        '${skin.title} · ${_stateLabel(s.status)} · ${_ago(s.lastActiveAt)}',
+        maxLines: 1, overflow: TextOverflow.ellipsis,
+        style: const TextStyle(color: Tech.inkFaint, fontSize: 11),
+      ),
+      trailing: s.running
+          ? Container(width: 8, height: 8,
+              decoration: const BoxDecoration(shape: BoxShape.circle, color: Tech.ok))
+          : null,
+      onTap: () => Navigator.pop(context, s),
+    );
+  }
+
+  String _stateLabel(SessionStatus st) => switch (st) {
+        SessionStatus.running => '运行中',
+        SessionStatus.waitingApproval => '待审批',
+        SessionStatus.completed => '完成',
+        SessionStatus.error => '出错',
+        SessionStatus.cancelled => '已打断',
+        _ => '空闲',
+      };
+
+  String _ago(DateTime t) {
+    final d = DateTime.now().difference(t);
+    if (d.inMinutes < 1) return '刚刚';
+    if (d.inMinutes < 60) return '${d.inMinutes} 分钟前';
+    if (d.inHours < 24) return '${d.inHours} 小时前';
+    return '${d.inDays} 天前';
   }
 }

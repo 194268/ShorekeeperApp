@@ -25,9 +25,12 @@ import '../portal_button.dart';
 /// 插话与打断 / 审批 / 问答 / 队列 / 模型与权限预设 / 上传 / 语音 /
 /// 插件管理 / 分享卡 / 后台任务 / 上下文油表。
 class DshShell extends StatefulWidget {
-  const DshShell({super.key, required this.controller});
+  const DshShell({super.key, required this.controller, this.initialSession});
 
   final AppController controller;
+
+  /// 统一搜索深链：连接建立后自动打开的会话 id。
+  final String? initialSession;
 
   @override
   State<DshShell> createState() => _DshShellState();
@@ -41,6 +44,7 @@ class _DshShellState extends State<DshShell> {
   void initState() {
     super.initState();
     store.attach();
+    if (widget.initialSession != null) store.pendingOpen = widget.initialSession;
   }
 
   @override

@@ -47,6 +47,8 @@ class SettingsShell extends StatelessWidget {
           child: ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              _ConnectionPanel(controller: controller),
+              const SizedBox(height: 14),
               _CredentialsCard(controller: controller),
               const SizedBox(height: 14),
               _DshEndpointCard(controller: controller),
@@ -375,6 +377,122 @@ class _GuardCardState extends State<_GuardCard> {
                   color: _probeOk! ? Tech.ok : Tech.bad,
                 ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 连接面板（P2 遗留项收口）：三平台状态一行一个 + 重连按钮
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _ConnectionPanel extends StatelessWidget {
+  const _ConnectionPanel({required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    return GlassPanel(
+      tint: Tech.cyan,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const _CardHeader(icon: Icons.wifi_rounded, title: '连接面板'),
+          const SizedBox(height: 8),
+          AnimatedBuilder(
+            animation: Listenable.merge([controller, controller.dsh, controller.zcode, controller.antigravity]),
+            builder: (context, _) => Column(
+              children: [
+                _line(context, PlatformSkin.dsh, controller.dsh.status.value, () async {
+                  final r = await controller.connectDshStored();
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        content: Text(r.ok ? 'DSH 已重连' : 'DSH 重连失败：${r.error}')));
+                  }
+                }),
+                _line(context, PlatformSkin.zcode, controller.zcode.status.value, () async {
+                  final r = await controller.zcode.connectWithStoredJwt();
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        content: Text(r.ok ? 'ZCode 已重连（JWT）' : 'ZCode 重连失败：${r.error}')));
+                  }
+                }),
+                _line(context, PlatformSkin.ag, controller.antigravity.status.value, () async {
+                  await controller.antigravity.restoreOnBoot();
+                  final o = await controller.antigravity.probeInstance();
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context)
+                        .showSnackBar(SnackBar(content: Text('AG 探针：${o.detail}')));
+                  }
+                }),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _line(BuildContext context, PlatformSkin skin, AdapterStatus status, VoidCallback onReconnect) {
+    final (label, color) = switch (status.link) {
+      LinkState.connected => ('已连接', Tech.ok),
+      LinkState.connecting => ('连接中', Tech.warn),
+      LinkState.reconnecting => ('重连中', Tech.warn),
+      LinkState.disconnected => (
+          status.auth == AuthState.unauthenticated ? '未配置' : '已断开',
+          status.auth == AuthState.unauthenticated ? Tech.inkFaint : Tech.bad),
+    };
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Container(
+            width: 26,
+            height: 26,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: skin.primary.withValues(alpha: 0.15),
+              border: Border.all(color: skin.primary.withValues(alpha: 0.45), width: 0.8),
+            ),
+            child: Text(skin.title.isEmpty ? '?' : skin.title[0],
+                style: TextStyle(color: skin.accent, fontSize: 11, fontWeight: FontWeight.w800)),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text('${skin.title} · $label',
+                style: TextStyle(color: color, fontSize: 12.5, fontWeight: FontWeight.w600)),
+          ),
+          if (status.detail != null && status.detail!.isNotEmpty)
+            Flexible(
+              child: Text(status.detail!,
+                  maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+            ),
+          const SizedBox(width: 8),
+          BouncyPress(
+            scale: 0.92,
+            onTap: onReconnect,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: skin.primary.withValues(alpha: 0.12),
+                border: Border.all(color: skin.primary.withValues(alpha: 0.5), width: 0.8),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.refresh_rounded, size: 13, color: skin.accent),
+                  const SizedBox(width: 4),
+                  Text('重连', style: TextStyle(color: skin.accent, fontSize: 11.5, fontWeight: FontWeight.w600)),
+                ],
+              ),
+            ),
           ),
         ],
       ),

@@ -8,6 +8,7 @@ import 'package:shorekeeper_core/shorekeeper_core.dart';
 import '../adapters/antigravity_adapter.dart';
 import '../adapters/dsh_adapter.dart';
 import '../adapters/zcode_adapter.dart';
+import '../guard/approval_notify.dart';
 import '../guard/guard_controller.dart';
 import '../vault/secure_vault.dart';
 import '../vcp/vcp_bridge_client.dart';
@@ -23,6 +24,9 @@ class AppController extends ChangeNotifier {
   final ZcodeAdapter zcode = ZcodeAdapter();
   final AntigravityAdapter antigravity = AntigravityAdapter();
   final GuardController guard = GuardController();
+
+  /// 审批通知栏快捷操作（ApprovalRequestEvent → 系统通知按钮 → 回投适配器）。
+  late final ApprovalNotify approvalNotify = ApprovalNotify(registry);
 
   List<PairedDevice> _devices = [];
   List<AgentSessionSummary> _sessions = [];
@@ -100,6 +104,7 @@ class AppController extends ChangeNotifier {
     await zcode.restoreOnBoot();
     await antigravity.restoreOnBoot();
     await _maybeStartGuard();
+    approvalNotify.start();
     refreshSessions();
   }
 
@@ -245,6 +250,7 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    approvalNotify.stop();
     _eventSub?.cancel();
     _guardSub?.cancel();
     guard.dispose();
