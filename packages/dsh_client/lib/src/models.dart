@@ -10,8 +10,10 @@ class DshSessionRow {
         blank = json['blank'] == true,
         agentAvailable = json['agentAvailable'] != false,
         cwd = json['cwd'] as String?,
+        parentSessionId = json['parentSessionId']?.toString(),
         asOfSeq = _asOfSeqOf(json),
-        title = _titleOf(json);
+        title = _titleOf(json),
+        projectionValues = _valuesOf(json);
 
   static int? _intOf(Object? v) => v is int ? v : (v is num ? v.toInt() : null);
 
@@ -46,6 +48,12 @@ class DshSessionRow {
     return null;
   }
 
+  static Map<String, dynamic> _valuesOf(Map<String, dynamic> json) {
+    final proj = json['projections'];
+    final values = proj is Map<String, dynamic> ? proj['values'] : null;
+    return values is Map<String, dynamic> ? Map<String, dynamic>.from(values) : const {};
+  }
+
   final String sessionId;
   final int? updatedAtMs;
   final bool running;
@@ -53,8 +61,14 @@ class DshSessionRow {
   final bool agentAvailable;
   final String? cwd;
 
+  /// 子智能体会话的父会话（null = 主会话）。
+  final String? parentSessionId;
+
   /// 投影游标（asOfSeq）—— historyPage 的 throughSeq 依据。
   final int? asOfSeq;
+
+  /// 投影 values 快照（title / todos / tokenUsage 等，防御式透传）。
+  final Map<String, dynamic> projectionValues;
 
   /// 投影标题（title → goal.objective 回退）。
   final String? title;
