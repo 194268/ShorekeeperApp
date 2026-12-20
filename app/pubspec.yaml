@@ -23,6 +23,12 @@ dependencies:
   shared_preferences: ^2.5.0
 
   cupertino_icons: ^1.0.8
+  flutter_markdown_plus: ^1.1.0
+
+  # DSH 平台语音输入（设备端 STT；不可用时 UI 明确降级）与分享卡
+  speech_to_text: ^7.3.0
+  share_plus: 13.3.1
+  file_selector: 1.1.0
 
 dev_dependencies:
   flutter_test:
@@ -31,3 +37,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/img/
