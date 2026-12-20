@@ -69,6 +69,16 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
 
   bool get hasDevice => _activeDeviceId != null;
 
+  /// 当前活跃设备 id（ZCode 平台 UI 高亮用）。
+  String? get activeDeviceId => _activeDeviceId;
+
+  /// 会话的 Conversation V4 状态机（ZCode 平台 UI 直接渲染行模型）；
+  /// 未订阅过的会话 = null。
+  ZcodeV4SessionState? v4StateOf(String sessionId) => _v4Sessions[sessionId];
+
+  /// 活跃 V4 会话（最近一帧到达的）—— 供 UI 默认打开。
+  Iterable<ZcodeV4SessionState> get v4Sessions => _v4Sessions.values;
+
   void _logLine(String m) {
     _logLines.add('${DateTime.now().toIso8601String()} $m');
     if (_logLines.length > 500) _logLines.removeRange(0, 100);
