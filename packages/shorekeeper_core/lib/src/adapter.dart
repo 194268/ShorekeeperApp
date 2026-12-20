@@ -82,7 +82,7 @@ abstract class AgentAdapter {
   Future<void> disconnect();
 
   // ---- 认证（URL 认证路径，不要求用户配置 API Key/SSH） ----
-  /// DSH：`http://host:port/?token=…`；ZCode：配对 URL（V1/V2 双兼容）；
+  /// DSH：接入地址（如 `http://host:3081`，网关自动鉴权）；ZCode：配对 URL（V1/V2 双兼容）；
   /// Antigravity：`https://antigravity.google.com/r/<id>`。
   Future<AuthResult> loginFromUrl(Uri url, {String? label});
 

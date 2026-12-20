@@ -1,11 +1,15 @@
 import 'package:flutter/material.dart';
-import 'package:shorekeeper_core/shorekeeper_core.dart';
 
+import 'design/effects.dart';
+import 'design/tech_theme.dart';
 import 'state/app_controller.dart';
-import 'ui/pages/home_page.dart';
-import 'ui/pages/login_page.dart';
+import 'ui/selector_page.dart';
 
-/// 应用根：装配 AppController，未登录 → 登录页；已登录 → 统一会话列表。
+/// 应用根：「时空交汇处」是唯一首页（P0-1）。
+///
+/// 不再以登录态分流首页 —— 各平台 Shell 内自带连接/登录卡，未连接也直接
+/// 进入（状态显示在星球上）。守岸人后台（守听/自动恢复）仍由 AppController
+/// 启动即拉起，与本页无关。
 class AppRoot extends StatefulWidget {
   const AppRoot({super.key});
 
@@ -42,32 +46,39 @@ class _AppRootState extends State<AppRoot> {
   @override
   Widget build(BuildContext context) {
     if (_booting) {
-      return const Scaffold(
-        body: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.waves, size: 56),
-              SizedBox(height: 16),
-              Text('守岸人正在唤醒…'),
-            ],
+      // 唤醒屏也用「时空交汇处」色系
+      return Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Tech.bg0, Tech.bg1, Tech.bg2],
+          ),
+        ),
+        child: const Scaffold(
+          backgroundColor: Colors.transparent,
+          body: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.hub_outlined, size: 54, color: Tech.cyan),
+                SizedBox(height: 16),
+                Text('正在交汇时空…', style: TextStyle(color: Tech.ink, fontSize: 14)),
+              ],
+            ),
           ),
         ),
       );
     }
     if (_bootError != null) {
       return Scaffold(
-        body: Center(child: Text('启动异常：$_bootError')),
+        backgroundColor: Tech.bg0,
+        body: Center(child: Text('启动异常：$_bootError', style: const TextStyle(color: Tech.ink))),
       );
     }
     return AnimatedBuilder(
       animation: _controller,
       builder: (context, _) {
-        final dshStatus = _controller.dsh.status.value;
-        final loggedIn = dshStatus.auth == AuthState.authenticated;
-        final page = loggedIn
-            ? HomePage(controller: _controller)
-            : LoginPage(controller: _controller);
         // 审批等全局提示
         final snack = _controller.snackbar;
         if (snack != null) {
@@ -79,7 +90,7 @@ class _AppRootState extends State<AppRoot> {
             _controller.clearSnackbar();
           });
         }
-        return page;
+        return SelectorPage(controller: _controller);
       },
     );
   }
