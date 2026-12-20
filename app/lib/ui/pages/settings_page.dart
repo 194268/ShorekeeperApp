@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
 
+import '../../adapters/dsh_adapter.dart';
 import '../../state/app_controller.dart';
 import '../../theme/glass.dart';
 import '../../theme/ocean_tokens.dart';
@@ -93,7 +94,7 @@ class SettingsPage extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 16),
-              _DshLongTermCard(controller: controller),
+              _DshEndpointCard(controller: controller),
               const SizedBox(height: 16),
               _GuardCard(controller: controller),
               const SizedBox(height: 16),
@@ -120,44 +121,35 @@ class SettingsPage extends StatelessWidget {
   }
 }
 
-/// DSH 长期 URL 卡 —— Tailscale 直连形态持久化：填一次，重启自动恢复。
-class _DshLongTermCard extends StatefulWidget {
-  const _DshLongTermCard({required this.controller});
+/// DSH 接入地址卡 —— 只填 base URL（dshgo 网关自动鉴权，无需 token）。
+class _DshEndpointCard extends StatefulWidget {
+  const _DshEndpointCard({required this.controller});
 
   final AppController controller;
 
   @override
-  State<_DshLongTermCard> createState() => _DshLongTermCardState();
+  State<_DshEndpointCard> createState() => _DshEndpointCardState();
 }
 
-class _DshLongTermCardState extends State<_DshLongTermCard> {
+class _DshEndpointCardState extends State<_DshEndpointCard> {
   final _ctrl = TextEditingController();
   bool _busy = false;
 
   @override
   void initState() {
     super.initState();
-    _ctrl.text = widget.controller.dshLongTermUrl ?? '';
+    _ctrl.text = widget.controller.dsh.currentEndpoint ?? '';
   }
 
   AppController get _c => widget.controller;
 
-  Future<void> _save() async {
-    await _c.setDshLongTermUrl(_ctrl.text);
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('长期 URL 已加密保存（重启自动恢复）')));
-    }
-  }
-
-  Future<void> _connectNow() async {
+  Future<void> _connect() async {
     setState(() => _busy = true);
-    await _c.setDshLongTermUrl(_ctrl.text);
-    final r = await _c.connectDshLongTerm();
+    final r = await _c.connectDsh(_ctrl.text);
     if (mounted) {
       setState(() => _busy = false);
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(r.ok ? 'DSH 已连接（长期 URL）' : '连接失败：${r.error}')));
+          content: Text(r.ok ? 'DSH 已连接' : '连接失败：${r.error}')));
     }
   }
 
@@ -173,7 +165,7 @@ class _DshLongTermCardState extends State<_DshLongTermCard> {
             children: [
               Icon(Icons.sailing, size: 18, color: theme.oceanAccent),
               const SizedBox(width: 8),
-              Text('DSH 长期 URL', style: theme.textTheme.titleMedium),
+              Text('DSH 接入地址', style: theme.textTheme.titleMedium),
               const Spacer(),
               StatusPill(
                 state: connected ? 'connected' : 'disconnected',
@@ -183,43 +175,41 @@ class _DshLongTermCardState extends State<_DshLongTermCard> {
           ),
           const SizedBox(height: 8),
           Text(
-            '填 Tailscale 直连地址即可长期使用（如 http://100.102.28.66:3081/?token=…）。'
-            '整串含 token 加密存储；重启后 cookie 失效时自动用它重登，无需重复粘贴。',
+            '只填 dshgo 地址即可（如 http://100.102.28.66:3081），不需要 token——'
+            '网关会自动完成鉴权；地址加密保存，之后进入 DSH 自动连接。',
             style: theme.textTheme.bodyMedium,
           ),
           const SizedBox(height: 10),
           TextField(
             controller: _ctrl,
             keyboardType: TextInputType.url,
-            maxLines: 2,
-            minLines: 1,
             decoration: const InputDecoration(
-              hintText: 'http://100.102.28.66:3081/?token=…',
-              labelText: '长期 URL',
+              hintText: DshAdapter.defaultEndpoint,
+              labelText: '接入地址',
             ),
-            onSubmitted: (_) => _save(),
+            onSubmitted: (_) => _connect(),
           ),
           const SizedBox(height: 10),
           Row(
             children: [
               FilledButton.icon(
-                onPressed: _busy ? null : _connectNow,
+                onPressed: _busy ? null : _connect,
                 icon: _busy
                     ? const SizedBox(
                         width: 14, height: 14,
                         child: CircularProgressIndicator(strokeWidth: 2))
                     : const Icon(Icons.sailing, size: 18),
-                label: const Text('立即连接'),
+                label: const Text('连接'),
               ),
-              const SizedBox(width: 10),
-              OutlinedButton(onPressed: _save, child: const Text('保存')),
               const Spacer(),
               TextButton(
-                onPressed: () async {
-                  await _c.setDshLongTermUrl(null);
-                  if (mounted) _ctrl.clear();
-                },
-                child: const Text('清除'),
+                onPressed: _busy
+                    ? null
+                    : () async {
+                        await _c.forgetDsh();
+                        if (mounted) _ctrl.clear();
+                      },
+                child: const Text('忘记地址'),
               ),
             ],
           ),

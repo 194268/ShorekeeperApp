@@ -32,8 +32,6 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
 
   static const _namespacePrefix = 'dsh';
 
-  /// 长期 URL 命名空间（注意：不带 `dsh/` 前缀，避免被设备凭据扫描误认）。
-  static const _longTermNs = 'dsh-longterm';
 
   @override
   AgentPlatform get platform => AgentPlatform.dsh;
@@ -59,45 +57,89 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
     notifyListeners();
   }
 
+  // ---- 接入地址（只需 base URL，如 http://100.102.28.66:3081；无需 token） ----
+
+  /// 默认接入地址（dshgo 网关，Tailscale 内网）。首次进入 DSH 的预填值。
+  static const defaultEndpoint = 'http://100.102.28.66:3081';
+
+  /// 固定设备命名空间（DSH 单实例）：`dsh/primary`。
+  static const primaryDeviceId = 'primary';
+
+  String get _ns => '$_namespacePrefix/$_deviceId';
+
+  /// 已保存的接入地址（密文册回读；未设置 = null）。
+  Future<String?> get endpoint async {
+    final vault = _vault;
+    if (vault == null || _deviceId == null) return null;
+    return vault.readSecret(_ns, 'baseUrl');
+  }
+
+  /// 当前进程内已连接的接入地址（未连接 = null）。
+  String? get currentEndpoint => _baseUrl;
+
   @override
   Future<void> init(CredentialVault vault, AdapterLog log) async {
     _vault = vault;
     _log = log;
-    _logLine('adapter init');
+    // 采用已存的设备命名空间（兼容旧 id），否则用固定 primary
+    final namespaces = await vault.namespaces();
+    final existing = namespaces.where((n) => n.startsWith('$_namespacePrefix/')).toList();
+    _deviceId = existing.isEmpty ? primaryDeviceId : existing.first.split('/').last;
+    await _migrateLegacyLongTermUrl();
+    _baseUrl = await endpoint;
+    _logLine('adapter init (endpoint=${_baseUrl ?? "unset"})');
   }
 
-  // ---- 认证 ----
+  /// 迁移：旧版「长期 URL」（dsh-longterm/url，可能带 ?token=）→ 接入地址（剥离 token）。
+  Future<void> _migrateLegacyLongTermUrl() async {
+    final vault = _vault;
+    if (vault == null) return;
+    final legacyNs = legacyLongTermNs;
+    final legacy = await vault.readSecret(legacyNs, 'url');
+    if (legacy != null && legacy.isNotEmpty) {
+      final launch = DshLaunchUrl.tryParse(legacy);
+      if (launch != null && await endpoint == null) {
+        await vault.writeSecret(_ns, 'baseUrl', launch.baseUrlString);
+      }
+    }
+    // 无论成败都清掉旧密钥（token 不再需要持久化）
+    await vault.deleteNamespace(legacyNs);
+  }
+
+  static const legacyLongTermNs = 'dsh-longterm';
+
+  // ---- 认证（连接） ----
 
   @override
-  Future<AuthResult> loginFromUrl(Uri url, {String? label}) async {
+  Future<AuthResult> loginFromUrl(Uri url, {String? label}) => connect(url.toString(), label: label);
+
+  /// 用接入地址连接（用户只填 base URL）。成功后该地址成为默认地址，持久化。
+  Future<AuthResult> connect(String rawAddress, {String? label}) async {
     final vault = _vault;
     if (vault == null) return const AuthResult(false, error: 'adapter not initialized');
-    final launch = DshLaunchUrl.tryParse(url.toString());
+    final launch = DshLaunchUrl.tryParse(rawAddress);
     if (launch == null) {
-      return const AuthResult(false, error: '不是有效的 DSH 启动 URL（需要 ?token= 参数）');
+      return const AuthResult(false, error: '地址格式不对（示例：http://100.102.28.66:3081）');
     }
-    _setStatus(const AdapterStatus(auth: AuthState.authenticating, link: LinkState.connecting,
-        detail: '正在用 token 登录…'));
+    _setStatus(AdapterStatus(
+        auth: AuthState.authenticating,
+        link: LinkState.connecting,
+        detail: '正在连接 ${launch.authority}…'));
     final r = await _connectWithLaunch(launch, label: label);
-    // 成功登录时把该 URL 升级为长期 URL（若尚未设置）——重启后 cookie 失效可自动重登
-    if (r.ok && await _readLongTermUrl() == null) {
-      await _writeLongTermUrl(url.toString());
-    }
     return r;
   }
 
-  /// 连接核心（登录与长期 URL 重登共用）。
-  Future<AuthResult> _connectWithLaunch(DshLaunchUrl launch,
-      {String? label, bool viaLongTerm = false}) async {
+  /// 连接核心（首次连接与重连共用）：登录（网关自动鉴权 / 直连 token）→ 流 → 探活。
+  Future<AuthResult> _connectWithLaunch(DshLaunchUrl launch, {String? label}) async {
     try {
+      await _teardownClient();
       final client = _client ??= DshClient(
           config: DshClientConfig(baseUrl: launch.base));
       await client.login(launch);
       await client.connectStreams();
       final ok = await client.probe();
       if (!ok) throw Exception('session/list probe failed');
-      _baseUrl = launch.base.toString().replaceFirst(RegExp(r'/+$'), '');
-      _deviceId = _deviceId ?? 'dsh-primary';
+      _baseUrl = launch.baseUrlString;
       await _persistCredentials();
       _wireEventStreams();
       _backoffMs = 500;
@@ -105,9 +147,7 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
         auth: AuthState.authenticated,
         link: LinkState.connected,
         lastConnectedAt: DateTime.now(),
-        detail: viaLongTerm
-            ? '已通过长期 URL 重连 ${launch.authority}'
-            : '已连接 ${launch.authority}',
+        detail: '已连接 ${launch.authority}',
       ));
       return AuthResult(true,
           device: PairedDevice(
@@ -117,12 +157,35 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
             addedAt: DateTime.now(),
             lastConnectedAt: DateTime.now(),
           ));
-    } catch (e) {
-      _logLine('login failed: $e');
+    } on DshAuthException catch (e) {
+      _logLine('auth failed: $e');
       _setStatus(AdapterStatus(
-          auth: AuthState.failed, link: LinkState.disconnected, detail: '$e'));
+          auth: AuthState.failed,
+          link: LinkState.disconnected,
+          detail: launch.hasToken
+              ? 'token 已失效（DSH 重启会换代）——改用网关地址 http://<主机>:3081 可免 token'
+              : '该地址没有网关自动鉴权（需要 dshgo），或 dshgo 未启动'));
+      return AuthResult(false, error: e.message);
+    } catch (e) {
+      _logLine('connect failed: $e');
+      _setStatus(AdapterStatus(
+          auth: AuthState.failed, link: LinkState.disconnected,
+          detail: '连不上 ${launch.authority}（Tailscale 未连或 dshgo 未启动）'));
       return AuthResult(false, error: e.toString());
     }
+  }
+
+  Future<void> _teardownClient() async {
+    final client = _client;
+    _client = null;
+    if (client == null) return;
+    for (final s in _followSubs.values) {
+      await s.cancel();
+    }
+    _followSubs.clear();
+    try {
+      await client.dispose();
+    } catch (_) {}
   }
 
   @override
@@ -133,104 +196,80 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
     final vault = _vault;
     final client = _client;
     if (vault == null || client == null || !client.hasAuth) return;
-    await vault.writeSecret('$_namespacePrefix/$_deviceId', 'baseUrl', _baseUrl!);
-    await vault.writeSecret('$_namespacePrefix/$_deviceId', 'cookieName', client.auth!.cookieName);
-    await vault.writeSecret('$_namespacePrefix/$_deviceId', 'cookieValue', client.auth!.cookieValue);
+    await vault.writeSecret(_ns, 'baseUrl', _baseUrl!);
+    await vault.writeSecret(_ns, 'cookieName', client.auth!.cookieName);
+    await vault.writeSecret(_ns, 'cookieValue', client.auth!.cookieValue);
   }
 
-  // ---- 长期 URL（含 token，整串加密落保险库；重启 cookie 失效时自动重登） ----
-
-  Future<String?> _readLongTermUrl() async =>
-      _vault?.readSecret(_longTermNs, 'url');
-
-  Future<void> _writeLongTermUrl(String url) async =>
-      _vault?.writeSecret(_longTermNs, 'url', url);
-
-  /// 设置页入口：显式更新/清除长期 URL（null = 清除）。
-  Future<void> setLongTermUrl(String? url) async {
-    final vault = _vault;
-    if (vault == null) return;
-    final t = url?.trim();
-    if (t == null || t.isEmpty) {
-      await vault.deleteSecret(_longTermNs, 'url');
-      return;
-    }
-    await vault.writeSecret(_longTermNs, 'url', t);
-  }
-
-  /// 当前长期 URL（设置页回显；密文读取）。
-  Future<String?> get longTermUrl => _readLongTermUrl();
-
-  /// 用长期 URL 立即连接（Tailscale 直连形态，如 http://100.102.28.66:3081/?token=…）。
-  Future<AuthResult> connectViaLongTermUrl() async {
-    final lt = await _readLongTermUrl();
-    if (lt == null || lt.isEmpty) {
-      return const AuthResult(false, error: '尚未设置长期 URL');
-    }
-    final launch = DshLaunchUrl.tryParse(lt);
-    if (launch == null) {
-      return const AuthResult(false,
-          error: '长期 URL 缺 token 参数（需 http://host:port/?token=…）');
-    }
+  /// 清除接入地址与凭据（忘记该 DSH）。
+  Future<void> forgetEndpoint() async {
+    await _teardownClient();
+    if (_deviceId != null) await _vault?.deleteNamespace(_ns);
+    _baseUrl = null;
     _setStatus(const AdapterStatus(
-        auth: AuthState.authenticating,
-        link: LinkState.connecting,
-        detail: '正在通过长期 URL 连接…'));
-    return _connectWithLaunch(launch, viaLongTerm: true);
+        auth: AuthState.unauthenticated, link: LinkState.disconnected));
+  }
+
+  /// 用已保存地址立即（重）连；未保存时用 [fallback]（默认网关地址）。
+  Future<AuthResult> connectStored({String? fallback = defaultEndpoint}) async {
+    final stored = await endpoint;
+    return connect(stored ?? fallback ?? '');
   }
 
   @override
   Future<void> restoreOnBoot() async {
+    final stored = await endpoint;
+    if (stored == null || stored.isEmpty) {
+      _logLine('restore: no endpoint saved');
+      _setStatus(const AdapterStatus());
+      return;
+    }
+    final launch = DshLaunchUrl.tryParse(stored);
+    if (launch == null) {
+      _setStatus(const AdapterStatus(
+          auth: AuthState.failed, detail: '已存接入地址无法解析，请重新设置'));
+      return;
+    }
+    _baseUrl = launch.baseUrlString;
+    _setStatus(AdapterStatus(
+        auth: AuthState.authenticating,
+        link: LinkState.connecting,
+        detail: '正在连接 ${launch.authority}…'));
+    // 快路径：已存 cookie 直接探活；失败（过期/换代/网络）→ 重新登录
+    if (await _tryStoredCookie(launch)) return;
+    await _connectWithLaunch(launch);
+  }
+
+  /// 已存 cookie 快路径。任何异常都返回 false 交给重新登录。
+  Future<bool> _tryStoredCookie(DshLaunchUrl launch) async {
     final vault = _vault;
-    if (vault == null) return;
-    final namespaces = await vault.namespaces();
-    final dshNs = namespaces.where((n) => n.startsWith('$_namespacePrefix/')).toList();
-    if (dshNs.isEmpty) {
-      _logLine('restore: no stored credentials');
-      return;
-    }
-    _deviceId = dshNs.first.split('/').last;
-    final baseUrl = await vault.readSecret(dshNs.first, 'baseUrl');
-    final cookieName = await vault.readSecret(dshNs.first, 'cookieName');
-    final cookieValue = await vault.readSecret(dshNs.first, 'cookieValue');
-    if (baseUrl == null || cookieName == null || cookieValue == null) {
-      _setStatus(const AdapterStatus(auth: AuthState.failed, detail: '凭据不完整，请重新登录'));
-      return;
-    }
-    _baseUrl = baseUrl;
-    _setStatus(const AdapterStatus(auth: AuthState.authenticating, link: LinkState.connecting,
-        detail: '正在静默恢复登录态…'));
+    if (vault == null) return false;
+    final cookieName = await vault.readSecret(_ns, 'cookieName');
+    final cookieValue = await vault.readSecret(_ns, 'cookieValue');
+    if (cookieName == null || cookieValue == null) return false;
     try {
-      final client = _client ??= DshClient(config: DshClientConfig(baseUrl: Uri.parse(baseUrl)));
+      await _teardownClient();
+      final client = _client ??= DshClient(
+          config: DshClientConfig(baseUrl: launch.base));
       client.attachCookie(DshAuthSession(cookieName: cookieName, cookieValue: cookieValue));
-      await client.connectStreams();
-      final ok = await client.probe();
-      if (!ok) {
-        // cookie 可能过期（30 天）或引擎换代 —— 先试长期 URL 自动重登
-        final lt = await _readLongTermUrl();
-        final launch = lt == null ? null : DshLaunchUrl.tryParse(lt);
-        if (launch != null) {
-          _logLine('cookie expired → long-term URL relogin');
-          final r = await _connectWithLaunch(launch, viaLongTerm: true);
-          if (r.ok) return;
-        }
-        _setStatus(const AdapterStatus(auth: AuthState.expired, link: LinkState.disconnected,
-            detail: '登录态已失效，请重新粘贴启动 URL 或更新长期 URL'));
-        return;
-      }
+      await client.connectStreams().timeout(const Duration(seconds: 8));
+      final ok = await client.probe().timeout(const Duration(seconds: 8));
+      if (!ok) return false;
       _wireEventStreams();
+      _backoffMs = 500;
       _setStatus(AdapterStatus(
         auth: AuthState.authenticated,
         link: LinkState.connected,
         lastConnectedAt: DateTime.now(),
-        detail: '已恢复连接',
+        detail: '已连接 ${launch.authority}',
       ));
+      return true;
     } catch (e) {
-      _logLine('restore failed: $e');
-      _setStatus(AdapterStatus(
-          auth: AuthState.failed, link: LinkState.disconnected, detail: '$e'));
+      _logLine('stored cookie fast-path failed: $e');
+      return false;
     }
   }
+
 
   /// 把 mux 帧路由进统一事件流（登录/恢复后调用一次）。
   void _wireEventStreams() {
@@ -592,8 +631,9 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
   Future<void> logout({bool wipeCredentials = true}) async {
     if (wipeCredentials && _deviceId != null) {
       await forgetDevice(_deviceId!);
+    } else {
+      await disconnect();
     }
-    await disconnect();
     _userDisconnected = false;
   }
 

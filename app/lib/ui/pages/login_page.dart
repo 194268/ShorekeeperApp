@@ -24,7 +24,7 @@ class _LoginPageState extends State<LoginPage> {
   void initState() {
     super.initState();
     // DSH 入口默认使用长期 URL（设置页可改；无则留空提示粘贴）
-    _urlCtrl.text = widget.controller.dshLongTermUrl ?? '';
+    _urlCtrl.text = '';
   }
 
   Future<void> _login() async {
@@ -34,7 +34,7 @@ class _LoginPageState extends State<LoginPage> {
       _busy = true;
       _error = null;
     });
-    final r = await widget.controller.loginDsh(Uri.parse(raw));
+    final r = await widget.controller.connectDsh(raw);
     if (!mounted) return;
     setState(() {
       _busy = false;

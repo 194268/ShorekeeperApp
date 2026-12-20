@@ -29,8 +29,11 @@ class DshAuthSession {
   String get headerValue => '$cookieName=$cookieValue';
 }
 
-/// `GET /?token=X`，不跟随重定向，捕获 Set-Cookie。
-/// 401 → [DshAuthException]（token 失效/换代）；303/302 → 成功。
+/// `GET <base>/`（不跟随重定向），捕获 Set-Cookie。两种形态同一入口：
+/// - 直连：`/?token=X` → 303 + cookie；401 = token 失效/换代。
+/// - 网关（dshgo，无 token）：浏览器式 `Accept: text/html` 根请求 → dshgo 自动完成
+///   上游 token 登录 → 303 + cookie（2026-12-20 实测，cookie 30 天）；
+///   401 = 该地址没有网关自动鉴权（裸 DSH），需改用带 token 的直连地址。
 /// ⚠ followRedirects 必须为 false：dart:io 默认跟随 303 到无 cookie 的 `/` 会得到
 /// 二跳 401，掩盖真实登录成功（活体踩坑实证）。
 Future<DshAuthSession> loginWithToken(DshLaunchUrl launch,
@@ -40,14 +43,17 @@ Future<DshAuthSession> loginWithToken(DshLaunchUrl launch,
   try {
     final req = http.Request('GET', launch.loginUri)
       ..followRedirects = false
-      ..headers['accept'] = 'text/html,*/*';
+      ..headers['accept'] = 'text/html,application/xhtml+xml,*/*';
     final resp = await c
         .send(req)
         .then(http.Response.fromStream)
         .timeout(const Duration(seconds: 10));
     if (resp.statusCode == 401) {
       await onReject();
-      throw DshAuthException('launch token rejected (stale token or wrong host)',
+      throw DshAuthException(
+          launch.hasToken
+              ? 'launch token rejected (stale token or wrong host)'
+              : 'gateway auth required (no dshgo auto-login at this address)',
           statusCode: 401);
     }
     if (resp.statusCode != 303 && resp.statusCode != 302) {
