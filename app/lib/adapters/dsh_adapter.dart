@@ -44,6 +44,9 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
 
   bool get hasDevice => _baseUrl != null;
 
+  /// 当前已登录的协议客户端（DSH 平台 UI 的状态层经此直接调用对齐 API）；未连接 = null。
+  DshClient? get client => _client;
+
   // ---- 基础设施 ----
 
   void _logLine(String m) {
