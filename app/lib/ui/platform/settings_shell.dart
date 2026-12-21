@@ -49,6 +49,8 @@ class SettingsShell extends StatelessWidget {
             children: [
               _ConnectionPanel(controller: controller),
               const SizedBox(height: 14),
+              _ZcodeConfigCard(controller: controller),
+              const SizedBox(height: 14),
               _CredentialsCard(controller: controller),
               const SizedBox(height: 14),
               _DshEndpointCard(controller: controller),
@@ -385,6 +387,132 @@ class _GuardCardState extends State<_GuardCard> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// ZCode 固定配置（复测需求）：配对 URL + z.ai JWT 像 DSH 长期 URL 一样
+// 在设置里固定持久化（加密），重启自动恢复直连。
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _ZcodeConfigCard extends StatefulWidget {
+  const _ZcodeConfigCard({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_ZcodeConfigCard> createState() => _ZcodeConfigCardState();
+}
+
+class _ZcodeConfigCardState extends State<_ZcodeConfigCard> {
+  final _url = TextEditingController();
+  final _jwt = TextEditingController();
+  bool _busy = false;
+  bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    _url.text = await widget.controller.zcode.storedPairUrl();
+    _jwt.text = await widget.controller.zcode.storedJwt();
+    if (mounted) setState(() => _loaded = true);
+  }
+
+  @override
+  void dispose() {
+    _url.dispose();
+    _jwt.dispose();
+    super.dispose();
+  }
+
+  Future<void> _connect() async {
+    setState(() => _busy = true);
+    await widget.controller.zcode.saveStoredPairUrl(_url.text);
+    if (_jwt.text.trim().isNotEmpty) {
+      await widget.controller.zcode.saveStoredJwt(_jwt.text);
+    }
+    final r = await widget.controller.zcode.connectFromStoredConfig();
+    if (mounted) {
+      setState(() => _busy = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(r.ok ? 'ZCode 已连接（固定配置已记住）' : '连接失败：${r.error ?? '?'}')));
+    }
+  }
+
+  Future<void> _clear() async {
+    await widget.controller.zcode.clearStoredConfig();
+    if (mounted) {
+      _url.clear();
+      _jwt.clear();
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('ZCode 固定配置已清除')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_loaded) return const SizedBox.shrink();
+    return GlassPanel(
+      tint: PlatformSkin.zcode.accent,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const _CardHeader(
+              icon: Icons.dark_mode_outlined, title: 'ZCode 固定配置'),
+          const SizedBox(height: 8),
+          const Text(
+            '配对 URL（/remote/v4?sid=…）与 z.ai JWT 一次配置、加密持久化，'
+            'App 重启自动恢复直连 —— 与 DSH 长期地址同款体验。',
+            style: TextStyle(color: Tech.inkDim, fontSize: 12, height: 1.5),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _url,
+            keyboardType: TextInputType.url,
+            style: const TextStyle(color: Tech.ink, fontSize: 12.5),
+            decoration: const InputDecoration(
+              prefixIcon: Icon(Icons.qr_code_rounded, size: 18),
+              hintText: '远控配对 URL（留空 = 只用 JWT）',
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _jwt,
+            obscureText: true,
+            style: const TextStyle(color: Tech.ink, fontSize: 12),
+            decoration: const InputDecoration(
+              prefixIcon: Icon(Icons.key_rounded, size: 18),
+              hintText: 'z.ai JWT（浏览器取 localStorage 键 zcodejwttoken）',
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              GlowButton(
+                label: _busy ? '连接中…' : '保存并连接',
+                icon: Icons.bolt_rounded,
+                color: PlatformSkin.zcode.accent,
+                busy: _busy,
+                onPressed: _connect,
+              ),
+              const SizedBox(width: 10),
+              GlowButton(
+                label: '清除固定配置',
+                icon: Icons.delete_outline_rounded,
+                color: Tech.inkDim,
+                outlined: true,
+                onPressed: _clear,
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 连接面板（P2 遗留项收口）：三平台状态一行一个 + 重连按钮
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -446,9 +574,12 @@ class _ConnectionPanel extends StatelessWidget {
           status.auth == AuthState.unauthenticated ? '未配置' : '已断开',
           status.auth == AuthState.unauthenticated ? Tech.inkFaint : Tech.bad),
     };
+    // 复测修复「重连按钮左右横跳」：详情固定为第二行、按钮占固定宽度槽位，
+    // 任何状态/详情变化都不再挤压横向布局。
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Container(
             width: 26,
@@ -464,33 +595,40 @@ class _ConnectionPanel extends StatelessWidget {
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: Text('${skin.title} · $label',
-                style: TextStyle(color: color, fontSize: 12.5, fontWeight: FontWeight.w600)),
-          ),
-          if (status.detail != null && status.detail!.isNotEmpty)
-            Flexible(
-              child: Text(status.detail!,
-                  maxLines: 1, overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${skin.title} · $label',
+                    style: TextStyle(color: color, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                if (status.detail != null && status.detail!.isNotEmpty)
+                  Text(status.detail!,
+                      maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+              ],
             ),
+          ),
           const SizedBox(width: 8),
-          BouncyPress(
-            scale: 0.92,
-            onTap: onReconnect,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                color: skin.primary.withValues(alpha: 0.12),
-                border: Border.all(color: skin.primary.withValues(alpha: 0.5), width: 0.8),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.refresh_rounded, size: 13, color: skin.accent),
-                  const SizedBox(width: 4),
-                  Text('重连', style: TextStyle(color: skin.accent, fontSize: 11.5, fontWeight: FontWeight.w600)),
-                ],
+          SizedBox(
+            width: 64,
+            child: BouncyPress(
+              scale: 0.92,
+              onTap: onReconnect,
+              child: Container(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  color: skin.primary.withValues(alpha: 0.12),
+                  border: Border.all(color: skin.primary.withValues(alpha: 0.5), width: 0.8),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.refresh_rounded, size: 13, color: skin.accent),
+                    const SizedBox(width: 4),
+                    Text('重连', style: TextStyle(color: skin.accent, fontSize: 11.5, fontWeight: FontWeight.w600)),
+                  ],
+                ),
               ),
             ),
           ),

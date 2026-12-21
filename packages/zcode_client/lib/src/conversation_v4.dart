@@ -114,7 +114,9 @@ Map<String, dynamic> buildSessionsIndexSubscribe({
   String clientMode = 'web-remote-replayable',
 }) =>
     {
-      'topic': 'sessions-index/${workspace['workspaceIdentity'] ?? workspace['workspaceKey']}',
+      // 桌面端 bundle 锚点 subscribeSessionsIndexV4：Tc(zr(K)) =
+      // sessions-index/<workspaceIdentity ?? workspacePath>（非 workspaceKey）
+      'topic': 'sessions-index/${workspace['workspaceIdentity'] ?? workspace['workspacePath'] ?? workspace['workspaceKey']}',
       'connectionId': connectionId,
       'clientMode': clientMode,
       'workspace': workspace,

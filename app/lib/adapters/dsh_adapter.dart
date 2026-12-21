@@ -30,6 +30,17 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
   String? _deviceId;
   final Map<String, StreamSubscription<Object?>> _followSubs = {};
 
+  /// mux/事件流监听（登录/每次重连重挂前先取消旧订阅 —— 复测修复：
+  /// 旧实现每轮重连都叠加新监听不取消旧的，socket 一抖多次触发重连 →
+  /// 「已连接/连接中反复横跳」）。
+  StreamSubscription<DshEventFrame>? _eventsSub;
+  StreamSubscription<MuxServerFrame>? _muxSub;
+  bool _streamsWired = false;
+
+  /// 状态迟滞：连接成功后短暂抖动不回退为「重连中」（真机复测修复横跳）。
+  Timer? _downgradeTimer;
+  static const _hysteresis = Duration(milliseconds: 2500);
+
   static const _namespacePrefix = 'dsh';
 
 
@@ -56,6 +67,28 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
   }
 
   void _setStatus(AdapterStatus s) {
+    // 迟滞闸门：连接态 → 非连接态的降级延迟 2.5s 生效；期间若重新连上则取消降级。
+    // （真机复测修复：mux 心跳抖动导致「已连接/连接中」反复横跳）
+    final wasUp = _statusN.value.link == LinkState.connected;
+    final nowUp = s.link == LinkState.connected;
+    // 用户主动断开/登出/失败态立即生效，不做迟滞
+    final explicit = _userDisconnected ||
+        s.auth == AuthState.unauthenticated ||
+        s.auth == AuthState.failed ||
+        s.auth == AuthState.expired;
+    if (wasUp && !nowUp && !explicit) {
+      _downgradeTimer?.cancel();
+      _downgradeTimer = Timer(_hysteresis, () {
+        _downgradeTimer = null;
+        _statusN.value = s;
+        notifyListeners();
+      });
+      // 已记录最近一次连接成功时间没变（detail 立即更新展示文字，不延迟）
+      _logLine('status downgrade deferred (${s.link}: ${s.detail})');
+      return;
+    }
+    if (nowUp) _downgradeTimer?.cancel();
+    _downgradeTimer = null;
     _statusN.value = s;
     notifyListeners();
   }
@@ -274,11 +307,15 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
   }
 
 
-  /// 把 mux 帧路由进统一事件流（登录/恢复后调用一次）。
+  /// 把 mux 帧路由进统一事件流（幂等：重挂前先取消旧订阅，防监听叠加）。
   void _wireEventStreams() {
     final client = _client;
     if (client == null) return;
-    client.events.listen((frame) {
+    if (_streamsWired && identical(client, _wiredClient)) return;
+    _unwireEventStreams();
+    _wiredClient = client;
+    _streamsWired = true;
+    _eventsSub = client.events.listen((frame) {
       if (_disposed) return;
       try {
         _onEventFrame(frame);
@@ -289,13 +326,24 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
       _logLine('events stream error: $e');
       _scheduleReconnect();
     });
-    client.mux.frames.listen((f) {
+    _muxSub = client.mux.frames.listen((f) {
       if (f.type == 'socket-closed') {
         _logLine('mux socket closed');
         _scheduleReconnect();
       }
     });
   }
+
+  void _unwireEventStreams() {
+    _eventsSub?.cancel();
+    _eventsSub = null;
+    _muxSub?.cancel();
+    _muxSub = null;
+    _streamsWired = false;
+    _wiredClient = null;
+  }
+
+  DshClient? _wiredClient;
 
   /// waterfall / emit → 统一事件。
   void _onEventFrame(DshEventFrame frame) {
@@ -431,6 +479,9 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
   Future<void> disconnect() async {
     _userDisconnected = true;
     _reconnectTimer?.cancel();
+    _downgradeTimer?.cancel();
+    _downgradeTimer = null;
+    _unwireEventStreams();
     for (final s in _followSubs.values) {
       await s.cancel();
     }

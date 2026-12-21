@@ -55,6 +55,10 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   Timer? _v4Watchdog;
   String? _clientId;
 
+  /// 状态迟滞（真机复测修复「已连接/连接中」横跳）：relay 短暂抖动不回退。
+  Timer? _downgradeTimer;
+  static const _hysteresis = Duration(milliseconds: 2500);
+
   /// OAuth 注入的 z.ai JWT（loginJwt 后加密持久化）。
   String? _jwt;
 
@@ -187,6 +191,60 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     return _connectRelay(sid);
   }
 
+  // ---- 设置固定持久化（复测需求：URL 与 JWT 像 DSH 一样在设置里固定）----
+  //
+  // 独立于「配对设备」的配置命名空间 zcode/config：jwt + pairUrl。
+  // 一次配置 → 加密落库 → 重启自动恢复连接（restoreOnBoot 优先走它）。
+
+  static const _configNs = 'zcode/config';
+
+  /// 保存设置卡里的固定 JWT（并立即生效 + 迁移进活跃设备命名空间）。
+  Future<void> saveStoredJwt(String jwt) async {
+    final t = jwt.trim();
+    if (t.isEmpty) return;
+    await _vault?.writeSecret(_configNs, 'jwt', t);
+    _jwt = t;
+    final id = _activeDeviceId;
+    if (id != null) await _vault?.writeSecret('zcode/$id', 'jwt', t);
+    _logLine('config jwt saved');
+    notifyListeners();
+  }
+
+  /// 保存设置卡里的固定配对 URL（V1/V2 皆可）。
+  Future<void> saveStoredPairUrl(String url) async {
+    final t = url.trim();
+    if (t.isEmpty) return;
+    await _vault?.writeSecret(_configNs, 'pairUrl', t);
+    _logLine('config pairUrl saved');
+    notifyListeners();
+  }
+
+  /// 设置卡回显用（无则空串）。
+  Future<String> storedJwt() async =>
+      await _vault?.readSecret(_configNs, 'jwt') ?? _jwt ?? '';
+
+  Future<String> storedPairUrl() async =>
+      await _vault?.readSecret(_configNs, 'pairUrl') ?? '';
+
+  /// 清除固定配置（JWT + URL；不动已配对设备凭据）。
+  Future<void> clearStoredConfig() async {
+    await _vault?.deleteSecret(_configNs, 'jwt');
+    await _vault?.deleteSecret(_configNs, 'pairUrl');
+    notifyListeners();
+  }
+
+  /// 用设置固定配置连接：配对 URL 优先（解析→连接），退回仅 JWT 路径。
+  Future<AuthResult> connectFromStoredConfig() async {
+    final jwt = await storedJwt();
+    if (jwt.isNotEmpty && jwt != _jwt) _jwt = jwt;
+    final url = await storedPairUrl();
+    if (url.isNotEmpty) {
+      final u = Uri.tryParse(url);
+      if (u != null) return loginFromUrl(u);
+    }
+    return connectWithStoredJwt();
+  }
+
   // ---- 认证 ----
 
   @override
@@ -279,7 +337,25 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   @override
   Future<void> restoreOnBoot() async {
     final vault = _vault;
-    if (vault == null || _activeDeviceId == null) return;
+    if (vault == null) return;
+    // ① 设置固定配置优先（复测需求：URL/JWT 固定持久化后重启直连）
+    final cfgJwt = await vault.readSecret(_configNs, 'jwt');
+    if (cfgJwt != null && cfgJwt.isNotEmpty) _jwt = cfgJwt;
+    final cfgUrl = await vault.readSecret(_configNs, 'pairUrl');
+    if (cfgUrl != null && cfgUrl.isNotEmpty) {
+      final u = Uri.tryParse(cfgUrl);
+      if (u != null) {
+        _setStatus(const AdapterStatus(
+            auth: AuthState.authenticating,
+            link: LinkState.connecting,
+            detail: '正在用固定配置恢复 ZCode…'));
+        final r = await loginFromUrl(u);
+        if (r.ok) return;
+        _logLine('config restore failed: ${r.error}，回退设备凭据');
+      }
+    }
+    // ② 配对设备凭据
+    if (_activeDeviceId == null) return;
     final ns = 'zcode/$_activeDeviceId';
     final sid = await vault.readSecret(ns, 'sid');
     if (sid == null) return;
@@ -340,32 +416,54 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
       if (_disposed) return;
       _logLine('relay state → $s');
       final cur = _statusN.value;
+      // 迟滞：连接态 → 抖动态（waitingPair/connecting/reconnecting）延迟生效，
+      // KICKED/需要登录/断开（明确状态变化）立即生效。
       switch (s) {
         case RelayState.paired:
+          _downgradeTimer?.cancel();
+          _downgradeTimer = null;
           _setStatus(cur.copyWith(
               auth: AuthState.authenticated,
               link: LinkState.connected,
               detail: '已连接 relay'));
         case RelayState.waitingPair:
-          _setStatus(cur.copyWith(
-              link: LinkState.connecting, detail: '等待桌面端确认配对…'));
+        case RelayState.reconnecting:
+        case RelayState.connecting:
+          if (cur.link != LinkState.connected) {
+            _setStatus(cur.copyWith(
+                link: LinkState.connecting,
+                detail: s == RelayState.waitingPair ? '等待桌面端确认配对…' : null,
+                clearDetail: s != RelayState.waitingPair));
+            return;
+          }
+          _downgradeTimer?.cancel();
+          _downgradeTimer = Timer(_hysteresis, () {
+            _downgradeTimer = null;
+            if (_disposed) return;
+            _setStatus(_statusN.value.copyWith(
+                link: LinkState.connecting,
+                detail: '链路抖动，保持连接…',
+                clearDetail: true));
+          });
         case RelayState.kicked:
+          _downgradeTimer?.cancel();
+          _downgradeTimer = null;
           _setStatus(cur.copyWith(
               auth: AuthState.expired,
               link: LinkState.disconnected,
               clearDetail: true,
               detail: '会话被顶替（KICKED）——请重新扫码'));
         case RelayState.authRequired:
+          _downgradeTimer?.cancel();
+          _downgradeTimer = null;
           _setStatus(cur.copyWith(
               auth: AuthState.expired,
               link: LinkState.disconnected,
               clearDetail: true,
               detail: '需要 z.ai 登录（注入 JWT）'));
-        case RelayState.reconnecting:
-          _setStatus(cur.copyWith(link: LinkState.reconnecting));
-        case RelayState.connecting:
-          _setStatus(cur.copyWith(link: LinkState.connecting));
         case RelayState.disconnected:
+          _downgradeTimer?.cancel();
+          _downgradeTimer = null;
           _setStatus(cur.copyWith(link: LinkState.disconnected));
       }
     });
@@ -502,33 +600,61 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   }
 
   /// V4 启动序列（§20）：hello → initialize → sessions-index 订阅。
+  ///
+  /// 真机复测修复「能连 relay 但没同步会话」：旧实现 hello/subscribe 任何一步
+  /// 抛错都会随未 await 的 async 静默死亡（看门狗都不会启动）。现在每步失败
+  /// 都落到状态 detail 并安排指数退避重试；订阅 topic 对齐桌面端实现
+  /// （bundle 锚点 subscribeSessionsIndexV4：`sessions-index/<identity>`，
+  /// identity = workspaceIdentity ?? workspacePath —— 不是 workspaceKey）。
   Future<void> _startV4() async {
-    // hello（helloRequired 门禁）
-    final hello = await _rpc('helloConversationV4', const {});
-    _logLine('hello: ${hello['clientMode']} / ${hello['deliveryProfile']}');
-    // clientHello（clientId 一经确定不可更换——本进程生命周期稳定）
-    await _rpc('initializeConversationV4',
-        {'clientHello': buildClientHello(clientId: _ensureClientId())});
-    _logLine('v4 initialized');
-    // sessions-index 订阅
-    final ack = await _rpc(
-        V4Const.mSessionsIndexReconcile,
-        buildSessionsIndexSubscribe(
-            workspace: _v4WorkspaceOf()));
-    _sessionsIndexSubscription =
-        ack['ack']?['subscriptionId']?.toString();
-    _logLine('sessions-index ack: $_sessionsIndexSubscription');
-    // 看门狗：20s 无帧 → resync（forceSnapshot）
-    _v4Watchdog?.cancel();
-    _v4Watchdog = Timer.periodic(const Duration(seconds: 20), (_) {
-      final anyLive = _v4Sessions.values.any((s) =>
-          DateTime.now().difference(s.lastFrameAt).inSeconds < 20);
-      if (!anyLive && _activeWorkspaceKey != null) {
-        _logLine('watchdog: 静默超阈值 → resync');
-        _resyncSessions();
-      }
-    });
+    try {
+      // hello（helloRequired 门禁）
+      final hello = await _rpc('helloConversationV4', const {});
+      _logLine('hello: ${hello['clientMode']} / ${hello['deliveryProfile']}');
+      // clientHello（clientId 一经确定不可更换——本进程生命周期稳定）
+      await _rpc('initializeConversationV4',
+          {'clientHello': buildClientHello(clientId: _ensureClientId())});
+      _logLine('v4 initialized');
+      // sessions-index 订阅（topic 后缀 = workspaceIdentity ?? workspacePath）
+      final ack = await _rpc(V4Const.mSessionsIndexReconcile,
+          buildSessionsIndexSubscribe(workspace: _v4WorkspaceOf()));
+      _sessionsIndexSubscription = ack['ack']?['subscriptionId']?.toString();
+      _logLine('sessions-index ack: $_sessionsIndexSubscription');
+      _setStatus(_statusN.value.copyWith(
+          clearDetail: true, detail: '已同步会话索引（${_sessionRows.length} 个会话）'));
+      // 快照兜底：8s 内没有任何索引帧 → 强制 resync
+      final rowsAtSubscribe = _sessionRows.length;
+      Timer(const Duration(seconds: 8), () {
+        if (_disposed || _sessionRows.isNotEmpty) return;
+        if (_sessionRows.length == rowsAtSubscribe) {
+          _logLine('索引快照 8s 未达 → forceSnapshot resync');
+          _resyncSessions();
+        }
+      });
+      // 看门狗：20s 无帧 → resync（forceSnapshot）
+      _v4Watchdog?.cancel();
+      _v4Watchdog = Timer.periodic(const Duration(seconds: 20), (_) {
+        final anyLive = _v4Sessions.values.any((s) =>
+            DateTime.now().difference(s.lastFrameAt).inSeconds < 20);
+        if (!anyLive && _activeWorkspaceKey != null) {
+          _logLine('watchdog: 静默超阈值 → resync');
+          _resyncSessions();
+        }
+      });
+    } catch (e) {
+      _logLine('V4 启动失败：$e');
+      _setStatus(_statusN.value.copyWith(
+          clearDetail: true, detail: '会话同步失败，正在重试…'));
+      _v4Retry?.cancel();
+      _v4Retry = Timer(Duration(milliseconds: _v4BackoffMs), () {
+        _v4BackoffMs = (_v4BackoffMs * 2).clamp(2000, 30000);
+        if (!_disposed && _frameAssembler != null) _startV4();
+      });
+    }
   }
+
+  Timer? _v4Retry;
+  int _v4BackoffMs = 2000;
 
   Map<String, dynamic> _v4WorkspaceOf() {
     final w = _activeWorkspace ?? const {};
@@ -635,12 +761,16 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     return s;
   }
 
-  /// 会话状态 → 会话索引行（列表页）。
+  /// 会话状态 → 会话索引行（列表页）。已有真标题时保留（占位符不回写覆盖）。
   void _syncSessionRow(ZcodeV4SessionState s) {
     final controlPhase = s.control?['phase']?.toString();
+    final existing = _sessionRows[s.sessionId];
+    final realTitle = existing != null && !existing.title.startsWith('(会话');
     _sessionRows[s.sessionId] = ZcodeSessionRow(
       sessionId: s.sessionId,
-      title: '(会话 ${s.sessionId.substring(0, min(8, s.sessionId.length))})',
+      title: realTitle
+          ? existing.title
+          : '(会话 ${s.sessionId.substring(0, min(8, s.sessionId.length))})',
       phase: controlPhase ?? 'unknown',
       lastActivityAt: DateTime.now(),
     );
@@ -652,6 +782,11 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     if (frame.isSnapshot) {
       for (final s in frame.sessions) {
         _upsertSessionRow(s);
+      }
+      if (frame.sessions.isNotEmpty) {
+        _setStatus(_statusN.value.copyWith(
+            clearDetail: true,
+            detail: '已同步 ${_sessionRows.length} 个会话'));
       }
     } else {
       final d = frame.delta;
@@ -989,6 +1124,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   Future<void> dispose() async {
     _disposed = true;
     _v4Watchdog?.cancel();
+    _downgradeTimer?.cancel();
     await _frameSub?.cancel();
     await _stateSub?.cancel();
     await _relay?.dispose();
