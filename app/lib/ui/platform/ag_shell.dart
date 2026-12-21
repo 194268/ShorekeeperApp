@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
 
 import '../../adapters/antigravity_adapter.dart';
@@ -6,6 +7,7 @@ import '../../design/effects.dart';
 import '../../design/tech_background.dart';
 import '../../design/tech_theme.dart';
 import '../../state/app_controller.dart';
+import '../mascot_media.dart';
 import '../mascots.dart';
 import '../portal_button.dart';
 
@@ -95,8 +97,7 @@ class _AgShellState extends State<AgShell> {
                         color: skin.primary.withValues(alpha: 0.1),
                         border: Border.all(color: skin.primary.withValues(alpha: 0.55), width: 1),
                       ),
-                      child: MascotView(mascot: Mascot.hachimi, size: 34, headOnly: true,
-                          primary: skin.primary, accent: skin.accent),
+                      child: MascotMedia(mascot: Mascot.hachimi, size: 34, headOnly: true),
                     ),
                     const SizedBox(width: 10),
                     Expanded(
@@ -134,7 +135,7 @@ class _AgShellState extends State<AgShell> {
                 Center(
                   child: SizedBox.square(
                     dimension: 136,
-                    child: MascotView(mascot: Mascot.hachimi, size: 136, primary: skin.primary, accent: skin.accent),
+                    child: MascotMedia(mascot: Mascot.hachimi, size: 136, circle: false),
                   ),
                 ),
                 const SizedBox(height: 6),
@@ -222,7 +223,10 @@ class _AgShellState extends State<AgShell> {
                   ),
                 ],
                 const SizedBox(height: 22),
-                // 会话流（信令协议阻塞 —— 接口占位）
+                // 复测 #11：App 内替代方案 —— 快捷操作台（不需要逐页跳浏览器）
+                _QuickOps(skin: skin, ag: ag, onToast: _toast),
+                const SizedBox(height: 14),
+                // 为何必须外部 + App 内替代边界（复测 #11 的「明确说明」）
                 GlassPanel(
                   tint: skin.primary,
                   padding: const EdgeInsets.all(14),
@@ -231,18 +235,23 @@ class _AgShellState extends State<AgShell> {
                     children: [
                       Row(
                         children: [
-                          Icon(Icons.satellite_alt_outlined, size: 15, color: skin.accent),
+                          Icon(Icons.info_outline_rounded, size: 15, color: skin.accent),
                           const SizedBox(width: 8),
-                          const Text('远端会话事件流',
+                          const Text('为什么登录/工作台必须走外部浏览器',
                               style: TextStyle(color: Tech.ink, fontSize: 13.5, fontWeight: FontWeight.w600)),
                         ],
                       ),
-                      const SizedBox(height: 6),
+                      const SizedBox(height: 8),
                       const Text(
-                        'antigravity.google.com 的 WebRTC 信令协议在本网络不可达（connect 000 实测），'
-                        '抓包需要可访问 Google 的网络 + 登录态。适配器已预留 '
-                        'AntigravityAdapter 的统一事件流接入口 —— 协议补齐后此处直接点亮。',
-                        style: TextStyle(color: Tech.inkDim, fontSize: 11.5, height: 1.5),
+                        '① Google 禁止嵌入式 WebView 走 OAuth（disallowed_useragent 实测拦截），'
+                        'App 内网页登录这条路被 Google 从协议层封死；\n'
+                        '② 登录态在 Chrome 的加密 cookie 库里，App 无法导出复用，'
+                        '所以「先在外部登录、再 App 内操作」也拿不到会话；\n'
+                        '③ antigravity.google.com 的远端会话信令（WebRTC datachannel）'
+                        '在本网络不可达（connect 000 实测），抓包需要可访问 Google 的网络。\n'
+                        '以上任一解除前，App 内提供上面的快捷操作台作为替代：状态探测、'
+                        'URL 管理、一键直达各页面 —— 协议补齐后事件流接入口直接点亮。',
+                        style: TextStyle(color: Tech.inkDim, fontSize: 11.5, height: 1.6),
                       ),
                     ],
                   ),
@@ -297,6 +306,79 @@ class _StateCard extends StatelessWidget {
                   ),
               ],
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// App 内快捷操作台（复测 #11）：探测 / 打开工作台 / 复制与编辑实例 URL，
+/// 一次点按直达，减少「为一个小动作跳出去一整个浏览器页」。
+class _QuickOps extends StatelessWidget {
+  const _QuickOps({required this.skin, required this.ag, required this.onToast});
+
+  final PlatformSkin skin;
+  final AntigravityAdapter ag;
+  final void Function(String) onToast;
+
+  @override
+  Widget build(BuildContext context) {
+    return GlassPanel(
+      tint: skin.accent,
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.handyman_rounded, size: 15, color: skin.accent),
+              const SizedBox(width: 8),
+              const Text('App 内操作台',
+                  style: TextStyle(color: Tech.ink, fontSize: 13.5, fontWeight: FontWeight.w600)),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              GlowButton(
+                label: '探测状态',
+                icon: Icons.radar_rounded,
+                color: skin.accent,
+                outlined: true,
+                onPressed: () async {
+                  final o = await ag.probeInstance();
+                  onToast('探针：${o.detail}');
+                },
+              ),
+              GlowButton(
+                label: '打开工作台',
+                icon: Icons.open_in_new_rounded,
+                color: skin.primary,
+                outlined: true,
+                onPressed: () async {
+                  final r = await ag.openWorkbench();
+                  onToast(r.ok ? '已拉起外部浏览器' : (r.error ?? '打开失败'));
+                },
+              ),
+              GlowButton(
+                label: '复制实例 URL',
+                icon: Icons.copy_rounded,
+                color: skin.accent,
+                outlined: true,
+                onPressed: () async {
+                  final url = ag.instanceUrl;
+                  if (url == null || url.isEmpty) {
+                    onToast('尚无实例 URL');
+                    return;
+                  }
+                  await Clipboard.setData(ClipboardData(text: url));
+                  onToast('已复制');
+                },
+              ),
+            ],
           ),
         ],
       ),

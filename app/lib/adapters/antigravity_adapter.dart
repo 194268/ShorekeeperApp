@@ -48,6 +48,9 @@ class AntigravityAdapter extends ChangeNotifier implements AgentAdapter {
   Stream<AgentEvent> get events => _eventsController.stream;
 
   bool get hasInstance => _instanceId != null;
+
+  /// 已配对实例 URL（设置/操作台展示与复制用；未配对 = null）。
+  String? get instanceUrl => _instanceUrl;
   AgPageState get pageState => _pageState;
   bool get hasSessionToken => _sessionToken != null && _sessionToken!.isNotEmpty;
 
