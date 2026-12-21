@@ -5,6 +5,7 @@ import 'package:shorekeeper_core/shorekeeper_core.dart';
 
 import '../design/effects.dart';
 import '../design/tech_background.dart';
+import 'mascot_media.dart';
 import '../design/tech_theme.dart';
 import '../state/app_controller.dart';
 import 'mascots.dart';
@@ -32,7 +33,9 @@ class SelectorPage extends StatefulWidget {
 }
 
 class _SelectorPageState extends State<SelectorPage> {
-  final _pages = PageController(viewportFraction: 0.66, initialPage: 0);
+  /// 无限循环轮播：从中点起滑（中点 % 3 == 0 → DSH 在正中起步）。
+  final _pages = PageController(
+      viewportFraction: 0.66, initialPage: 3 * _OrbCarousel._loops ~/ 2);
   int _index = 0;
 
   @override
@@ -41,7 +44,8 @@ class _SelectorPageState extends State<SelectorPage> {
     super.dispose();
   }
 
-  void _onPageChanged(int i) => setState(() => _index = i);
+  void _onPageChanged(int vi) =>
+      setState(() => _index = vi % PlatformSkin.all.length);
 
   Future<void> _enter(PlatformSkin skin, {AgentSessionSummary? session}) async {
     final context_ = context;
@@ -98,8 +102,16 @@ class _SelectorPageState extends State<SelectorPage> {
                     app: widget.controller,
                     onPageChanged: _onPageChanged,
                     onEnter: _enter,
-                    onTapSide: (i) => _pages.animateToPage(i,
-                        duration: const Duration(milliseconds: 420), curve: Curves.easeOutCubic),
+                    onTapSide: (i) {
+                      final cur = _pages.hasClients ? (_pages.page ?? 0) : 0.0;
+                      final n = PlatformSkin.all.length;
+                      // 最近的那一页同平台（向左向右都永远可达）
+                      var target = (cur.round() - cur.round() % n) + i;
+                      if ((target - cur).abs() > n) target -= (target > cur ? n : -n);
+                      _pages.animateToPage(target,
+                          duration: const Duration(milliseconds: 420),
+                          curve: Curves.easeOutCubic);
+                    },
                   ),
                 ),
                 const Spacer(flex: 1),
@@ -130,6 +142,9 @@ class _VcpOrb extends StatefulWidget {
 }
 
 class _VcpOrbState extends State<_VcpOrb> with SingleTickerProviderStateMixin {
+  /// 复测需求：环绕动效必须**永续运动**——不随首页水平滑动换页而停成固定形态。
+  /// 独立 AnimationController（repeat 永不停）+ RepaintBoundary 隔离：
+  /// PageView 拖拽引发的整页重建不影响这层的帧时钟。
   late final AnimationController _c =
       AnimationController(vsync: this, duration: const Duration(seconds: 9))..repeat();
 
@@ -141,17 +156,20 @@ class _VcpOrbState extends State<_VcpOrb> with SingleTickerProviderStateMixin {
 
   @override
   Widget build(BuildContext context) {
+    const dim = 176.0;
     return SizedBox(
-      width: 168,
-      height: 158,
+      width: dim,
+      height: dim - 6,
       child: Stack(
         alignment: Alignment.center,
         children: [
-          // 环绕光带（三条不同倾角的旋转轨道 + 奔跑光点）
+          // 远端层：轨道背面粒子 + 光带（粒子绕行 sin<0 时画在这层 → 被头像遮挡）
           RepaintBoundary(
             child: SizedBox.square(
-              dimension: 168,
-              child: CustomPaint(painter: _OrbitRibbonPainter(t: _c.value, repaint: _c)),
+              dimension: dim,
+              child: CustomPaint(
+                painter: _OrbitRibbonPainter(t: _c.value, farSide: true, repaint: _c),
+              ),
             ),
           ),
           // 头像
@@ -185,6 +203,16 @@ class _VcpOrbState extends State<_VcpOrb> with SingleTickerProviderStateMixin {
               ),
             ),
           ),
+          // 近端层：轨道正面粒子（越过头像前方 → 真实「绕着转」）
+          Positioned.fill(
+            child: IgnorePointer(
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  painter: _OrbitRibbonPainter(t: _c.value, farSide: false, repaint: _c),
+                ),
+              ),
+            ),
+          ),
           // 标签
           Positioned(
             bottom: 0,
@@ -196,66 +224,122 @@ class _VcpOrbState extends State<_VcpOrb> with SingleTickerProviderStateMixin {
   }
 }
 
+/// 环绕光带 + 星屑粒子（[farSide]=true 画远端半轨道，false 画近端）。
 class _OrbitRibbonPainter extends CustomPainter {
-  _OrbitRibbonPainter({required this.t, required Listenable repaint}) : super(repaint: repaint);
+  _OrbitRibbonPainter({required this.t, required this.farSide, required Listenable repaint})
+      : super(repaint: repaint);
 
   final double t;
+  final bool farSide;
 
   @override
   void paint(Canvas canvas, Size size) {
     final c = size.center(Offset.zero);
     final tau = math.pi * 2;
-    // 底部柔光
-    canvas.drawCircle(
-        c,
-        size.width * 0.46,
-        Paint()
-          ..shader = RadialGradient(colors: [
-            Tech.cyan.withValues(alpha: 0.16),
-            Tech.cyan.withValues(alpha: 0),
-          ]).createShader(Rect.fromCircle(center: c, radius: size.width * 0.46)));
+    if (farSide) {
+      // 底部柔光（只画一次）
+      canvas.drawCircle(
+          c,
+          size.width * 0.46,
+          Paint()
+            ..shader = RadialGradient(colors: [
+              Tech.cyan.withValues(alpha: 0.16),
+              Tech.cyan.withValues(alpha: 0),
+            ]).createShader(Rect.fromCircle(center: c, radius: size.width * 0.46)));
+    }
     const orbits = [
       (0.86, 0.36, 0.0, 1.0),
       (0.92, 0.30, 1.2, -0.7),
       (0.80, 0.44, -0.9, 1.4),
     ];
+    if (!farSide) {
+      // 近端层：光带下半段淡前缘（有立体穿插感而不压头像）
+      for (var i = 0; i < orbits.length; i++) {
+        final (w, h, tilt, speed) = orbits[i];
+        canvas.save();
+        canvas.translate(c.dx, c.dy);
+        canvas.rotate(tilt + math.sin(t * tau + i) * 0.08);
+        final rect = Rect.fromCenter(center: Offset.zero, width: size.width * w, height: size.width * h);
+        canvas.clipRect(Rect.fromLTWH(rect.left, 0, rect.width, rect.height));
+        canvas.drawOval(
+            rect,
+            Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.4
+              ..shader = SweepGradient(
+                startAngle: 0,
+                endAngle: tau,
+                transform: GradientRotation(t * tau * speed + i * 2.1),
+                colors: [
+                  Tech.cyan.withValues(alpha: 0),
+                  Tech.cyan.withValues(alpha: 0.35),
+                  const Color(0xFF8B7CFF).withValues(alpha: 0.25),
+                  Tech.cyan.withValues(alpha: 0),
+                  Tech.cyan.withValues(alpha: 0),
+                ],
+                stops: const [0, 0.18, 0.36, 0.6, 1],
+              ).createShader(rect));
+        canvas.restore();
+      }
+    }
     for (var i = 0; i < orbits.length; i++) {
       final (w, h, tilt, speed) = orbits[i];
       canvas.save();
       canvas.translate(c.dx, c.dy);
       canvas.rotate(tilt + math.sin(t * tau + i) * 0.08);
       final rect = Rect.fromCenter(center: Offset.zero, width: size.width * w, height: size.width * h);
-      // 光带：扫掠渐变的描边环
-      canvas.drawOval(
-          rect,
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2.2
-            ..shader = SweepGradient(
-              startAngle: 0,
-              endAngle: tau,
-              transform: GradientRotation(t * tau * speed + i * 2.1),
-              colors: [
-                Tech.cyan.withValues(alpha: 0),
-                Tech.cyan.withValues(alpha: 0.9),
-                const Color(0xFF8B7CFF).withValues(alpha: 0.7),
-                Tech.cyan.withValues(alpha: 0),
-                Tech.cyan.withValues(alpha: 0),
-              ],
-              stops: const [0, 0.18, 0.36, 0.6, 1],
-            ).createShader(rect));
-      // 奔跑光点
-      final a = t * tau * speed + i * 2.1 + 0.18;
-      canvas.drawCircle(
-          Offset(math.cos(a) * rect.width / 2, math.sin(a) * rect.height / 2),
-          2.6,
-          Paint()..color = Colors.white);
+      if (farSide) {
+        // 光带：扫掠渐变的描边环（整环只画在远端层）
+        canvas.drawOval(
+            rect,
+            Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 2.2
+              ..shader = SweepGradient(
+                startAngle: 0,
+                endAngle: tau,
+                transform: GradientRotation(t * tau * speed + i * 2.1),
+                colors: [
+                  Tech.cyan.withValues(alpha: 0),
+                  Tech.cyan.withValues(alpha: 0.9),
+                  const Color(0xFF8B7CFF).withValues(alpha: 0.7),
+                  Tech.cyan.withValues(alpha: 0),
+                  Tech.cyan.withValues(alpha: 0),
+                ],
+                stops: const [0, 0.18, 0.36, 0.6, 1],
+              ).createShader(rect));
+        // 奔跑光点（远端时画在这层）
+        final a = t * tau * speed + i * 2.1 + 0.18;
+        if (math.sin(a) < 0) {
+          canvas.drawCircle(
+              Offset(math.cos(a) * rect.width / 2, math.sin(a) * rect.height / 2),
+              2.6,
+              Paint()..color = Colors.white.withValues(alpha: 0.75));
+        }
+      }
+      // 星屑粒子：每条轨道 8 颗，前后由 sin(a) 决定归属层
+      for (var p = 0; p < 8; p++) {
+        final a = (t * tau * speed + p * tau / 8 + i * 1.7) % tau;
+        final sinA = math.sin(a);
+        final isFar = sinA < 0;
+        if (isFar != farSide) continue;
+        final x = math.cos(a) * rect.width / 2;
+        final y = sinA * rect.height / 2;
+        final depth = sinA.abs();
+        final twinkle = 0.55 + 0.45 * math.sin(t * tau * 2 + p * 2.4 + i);
+        final alpha = (isFar ? 0.16 + 0.3 * depth : 0.35 + 0.6 * depth) * twinkle;
+        final radius = (isFar ? 0.9 : 1.3) + depth * 1.5;
+        canvas.drawCircle(
+            Offset(x, y),
+            radius,
+            Paint()..color = (p.isEven ? Tech.cyan : const Color(0xFF8B7CFF)).withValues(alpha: alpha));
+      }
       canvas.restore();
     }
   }
 
   @override
-  bool shouldRepaint(_OrbitRibbonPainter old) => old.t != t;
+  bool shouldRepaint(_OrbitRibbonPainter old) => old.t != t || old.farSide != farSide;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -279,29 +363,38 @@ class _OrbCarousel extends StatelessWidget {
   final ValueChanged<PlatformSkin> onEnter;
   final ValueChanged<int> onTapSide;
 
+  /// 复测修复「DSH 往左滑划不动 / 应能滑到 Antigravity」：
+  /// 有限 3 页 PageView 在端点被吞手势且方向受限；改为**无限循环轮播**
+  /// （大页数取模），任何平台向任何方向滑都永远有下一页——
+  /// DSH 左滑依次到 ZCode → Antigravity → 回 DSH，永不到头。
+  static const _loops = 501;
+
   @override
   Widget build(BuildContext context) {
+    final n = PlatformSkin.all.length;
     return PageView.builder(
       controller: controller,
-      itemCount: PlatformSkin.all.length,
-      physics: const BouncingScrollPhysics(),
+      itemCount: n * _loops,
+      physics: const BouncingScrollPhysics(
+          decelerationRate: ScrollDecelerationRate.fast),
       onPageChanged: onPageChanged,
-      itemBuilder: (context, i) {
+      itemBuilder: (context, vi) {
+        final i = vi % n;
         return AnimatedBuilder(
           animation: controller,
           builder: (context, child) {
             double page;
             try {
-              page = controller.page ?? index.toDouble();
+              page = controller.page ?? (n * _loops ~/ 2).toDouble();
             } catch (_) {
-              page = index.toDouble();
+              page = (n * _loops ~/ 2).toDouble();
             }
-            final off = (page - i).clamp(-1.4, 1.4);
+            final off = (page - vi).clamp(-1.4, 1.4);
             final f = off.clamp(-1.0, 1.0);
             final perspective = Matrix4.identity()
               ..setEntry(3, 2, 0.0014)
               ..translate(f * MediaQuery.sizeOf(context).width * 0.05)
-              ..rotateY(-f * 0.95)
+              ..rotateY(-f * 0.85)
               ..rotateX(f.abs() * 0.08)
               ..scale(1 - 0.17 * f.abs());
             return Transform(
@@ -390,77 +483,69 @@ class _PlatformOrbState extends State<_PlatformOrb> with SingleTickerProviderSta
                 child: Stack(
                   alignment: Alignment.center,
                   children: [
-                    // 星环（倾斜，随时间旋转）
+                    // 远端层：星球本体（晨昏线/自转斑块/大气光）+ 星环远半 + 粒子远端
                     CustomPaint(
                       size: Size.square(d + 44),
-                      painter: _PlanetRingPainter(
+                      painter: _PlanetPainter(
                         t: _c.value,
-                        color: skin.accent,
+                        skin: skin,
+                        diameter: d,
+                        farSide: true,
                         repaint: _c,
                       ),
                     ),
-                    // 星球本体
+                    // 星球交互层：表面流纹 + 高光 + 吉祥物动图
                     BouncyPress(
                       scale: 0.93,
                       onTap: widget.onTap,
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 320),
-                        curve: Curves.easeOutCubic,
-                        width: d,
-                        height: d,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: RadialGradient(
-                            center: const Alignment(-0.38, -0.42),
-                            radius: 1.05,
-                            colors: [
-                              Color.lerp(skin.primary, Colors.white, 0.55)!,
-                              skin.primary,
-                              Color.lerp(skin.primary, Colors.black, 0.62)!,
-                            ],
-                            stops: const [0, 0.42, 1],
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: skin.glow.withValues(alpha: widget.centered ? 0.62 : 0.28),
-                              blurRadius: widget.centered ? 46 : 26,
-                              spreadRadius: 4,
-                            ),
-                          ],
-                        ),
-                        child: Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            // 表面流纹（球面数据流）
-                            ClipOval(
-                              child: CustomPaint(
-                                size: Size.square(d),
-                                painter: _SphereFlowPainter(t: _c.value, color: skin.accent, repaint: _c),
-                              ),
-                            ),
-                            // 顶部高光
-                            Positioned(
-                              top: d * 0.11,
-                              left: d * 0.19,
-                              child: Container(
-                                width: d * 0.34,
-                                height: d * 0.16,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  gradient: RadialGradient(colors: [
-                                    Colors.white.withValues(alpha: 0.55),
-                                    Colors.white.withValues(alpha: 0),
-                                  ]),
+                      child: ClipOval(
+                        child: SizedBox(
+                          width: d,
+                          height: d,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              Positioned.fill(
+                                child: CustomPaint(
+                                  painter: _SphereFlowPainter(t: _c.value, color: skin.accent),
                                 ),
                               ),
-                            ),
-                            MascotView(
-                              mascot: _mascot,
-                              size: d * 0.66,
-                              primary: skin.primary,
-                              accent: skin.accent,
-                            ),
-                          ],
+                              Positioned(
+                                top: d * 0.06,
+                                left: d * 0.16,
+                                child: Container(
+                                  width: d * 0.36,
+                                  height: d * 0.17,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    gradient: RadialGradient(colors: [
+                                      Colors.white.withValues(alpha: 0.55),
+                                      Colors.white.withValues(alpha: 0),
+                                    ]),
+                                  ),
+                                ),
+                              ),
+                              MascotMedia(
+                                mascot: _mascot,
+                                size: d * 0.72,
+                                circle: false,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    // 近端层：星环近半弧 + 粒子近端（穿越星球前方）
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: CustomPaint(
+                          painter: _PlanetPainter(
+                            t: _c.value,
+                            skin: skin,
+                            diameter: d,
+                            farSide: false,
+                            repaint: _c,
+                          ),
                         ),
                       ),
                     ),
@@ -620,56 +705,185 @@ class _PulseDotState extends State<_PulseDot> with SingleTickerProviderStateMixi
   }
 }
 
-/// 星球外的倾斜星环（渐隐渐现的旋转光环）。
-class _PlanetRingPainter extends CustomPainter {
-  _PlanetRingPainter({required this.t, required this.color, required Listenable repaint})
-      : super(repaint: repaint);
+/// 立体星球 painter（复测需求：球体改为星球立体模型 + 粒子叠加关系）。
+///
+/// - [farSide]=true：星球本体（球面明暗 + 晨昏线 + 自转表面斑块 + 大气边缘光）
+///   + 星环远半 + 轨道粒子远端 —— 画在交互层之下，被星球遮挡；
+/// - [farSide]=false：星环近半弧 + 轨道粒子近端 —— 穿越星球前方。
+/// 遮挡关系由此形成真实的 3D 穿插。
+class _PlanetPainter extends CustomPainter {
+  _PlanetPainter({
+    required this.t,
+    required this.skin,
+    required this.diameter,
+    required this.farSide,
+    required Listenable repaint,
+  }) : super(repaint: repaint);
 
   final double t;
-  final Color color;
+  final PlatformSkin skin;
+  final double diameter;
+  final bool farSide;
 
   @override
   void paint(Canvas canvas, Size size) {
     final c = size.center(Offset.zero);
     final tau = math.pi * 2;
-    canvas.save();
-    canvas.translate(c.dx, c.dy);
-    canvas.rotate(-0.42 + math.sin(t * tau) * 0.05);
-    final rect = Rect.fromCenter(center: Offset.zero, width: size.width * 0.98, height: size.width * 0.36);
-    canvas.drawOval(
-        rect,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.4
-          ..shader = SweepGradient(
-            startAngle: 0,
-            endAngle: tau,
-            transform: GradientRotation(t * tau * 1.3),
-            colors: [
-              color.withValues(alpha: 0.05),
-              color.withValues(alpha: 0.9),
-              color.withValues(alpha: 0.05),
-              color.withValues(alpha: 0.5),
-              color.withValues(alpha: 0.05),
-            ],
-          ).createShader(rect));
-    // 环上卫星
-    final a = t * tau * 1.3;
-    canvas.drawCircle(
-        Offset(math.cos(a) * rect.width / 2, math.sin(a) * rect.height / 2),
-        3.2,
-        Paint()..color = Colors.white.withValues(alpha: 0.95));
-    canvas.restore();
+    final orbR = diameter / 2;
+    final ringRect = Rect.fromCenter(
+        center: c, width: size.width * 0.94, height: size.width * 0.30);
+
+    if (farSide) {
+      // ── 星球本体 ──
+      canvas.drawCircle(
+          c,
+          orbR,
+          Paint()
+            ..shader = RadialGradient(
+              center: const Alignment(-0.38, -0.42),
+              radius: 1.05,
+              colors: [
+                Color.lerp(skin.primary, Colors.white, 0.5)!,
+                skin.primary,
+                Color.lerp(skin.primary, Colors.black, 0.62)!,
+              ],
+              stops: const [0, 0.42, 1],
+            ).createShader(Rect.fromCircle(center: c, radius: orbR)));
+      // 自转表面斑块（沿纬度横移，裁剪在球内）
+      canvas.save();
+      canvas.clipPath(
+          Path()..addOval(Rect.fromCircle(center: c, radius: orbR - 0.5)));
+      for (var i = 0; i < 3; i++) {
+        final u = ((t * (0.03 + i * 0.012)) + i * 0.37) % 1.4 - 0.2;
+        final y = c.dy + orbR * (0.26 - i * 0.22);
+        final rx = orbR * (0.34 - i * 0.06);
+        final ry = rx * (0.30 + i * 0.08);
+        final cx = c.dx + (u * 2 - 0.2) * size.width * 0.42;
+        final shade = Color.lerp(skin.primary, Colors.black, 0.28 + i * 0.1)!;
+        canvas.drawOval(
+            Rect.fromCenter(center: Offset(cx, y), width: rx * 2, height: ry * 2),
+            Paint()..color = shade.withValues(alpha: 0.20));
+      }
+      // 晨昏线阴影（右侧月牙暗面）
+      canvas.drawCircle(
+          Offset(c.dx + orbR * 0.52, c.dy - orbR * 0.1),
+          orbR * 0.92,
+          Paint()
+            ..shader = RadialGradient(
+              center: const Alignment(-0.6, 0),
+              radius: 1.1,
+              colors: [
+                Colors.black.withValues(alpha: 0),
+                Colors.black.withValues(alpha: 0.42),
+              ],
+              stops: const [0.55, 1],
+            ).createShader(Rect.fromCircle(center: c, radius: orbR)));
+      canvas.restore();
+      // 大气边缘光
+      canvas.drawCircle(
+          c,
+          orbR + 1.4,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2
+            ..color = skin.accent.withValues(alpha: 0.30));
+      canvas.drawCircle(
+          c,
+          orbR + 7,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 4
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6)
+            ..color = skin.glow.withValues(alpha: 0.18));
+      // 星环远半 + 环上卫星（远端引导点）
+      _drawRing(canvas, ringRect, full: true);
+    } else {
+      _drawRing(canvas, ringRect, full: false);
+    }
+
+    // ── 轨道粒子（椭圆轨道，sin 决定前后层）──
+    const orbits = [(0.94, 0.40, -0.38), (0.82, 0.50, 0.22)];
+    for (var i = 0; i < orbits.length; i++) {
+      final (w, h, tilt) = orbits[i];
+      canvas.save();
+      canvas.translate(c.dx, c.dy);
+      canvas.rotate(tilt);
+      final rect = Rect.fromCenter(
+          center: Offset.zero, width: size.width * w, height: size.width * h);
+      for (var p = 0; p < 7; p++) {
+        final a = (t * tau * (0.5 + i * 0.35) + p * tau / 7 + i * 2.3) % tau;
+        final sinA = math.sin(a);
+        final isFar = sinA < 0;
+        if (isFar != farSide) continue;
+        final x = math.cos(a) * rect.width / 2;
+        final y = sinA * rect.height / 2;
+        final depth = sinA.abs();
+        canvas.drawCircle(
+            Offset(x, y),
+            (isFar ? 1.0 : 1.5) + depth * 1.6,
+            Paint()
+              ..color = (p.isEven ? Colors.white : skin.accent)
+                  .withValues(alpha: (isFar ? 0.25 : 0.55) + depth * 0.35));
+      }
+      canvas.restore();
+    }
+  }
+
+  void _drawRing(Canvas canvas, Rect rect, {required bool full}) {
+    final tau = math.pi * 2;
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.4
+      ..shader = SweepGradient(
+        startAngle: 0,
+        endAngle: tau,
+        transform: GradientRotation(t * tau * 1.3),
+        colors: [
+          skin.glow.withValues(alpha: 0.05),
+          skin.glow.withValues(alpha: 0.85),
+          skin.glow.withValues(alpha: 0.05),
+          skin.glow.withValues(alpha: 0.45),
+          skin.glow.withValues(alpha: 0.05),
+        ],
+      ).createShader(rect);
+    if (full) {
+      canvas.drawOval(rect, paint);
+      final a = t * tau * 1.3;
+      final y = math.sin(a) * rect.height / 2;
+      if (y < 0) {
+        canvas.drawCircle(
+            Offset(rect.center.dx + math.cos(a) * rect.width / 2,
+                rect.center.dy + y),
+            3.0,
+            Paint()..color = Colors.white.withValues(alpha: 0.9));
+      }
+    } else {
+      // 只画下半段（视觉上在星球前方）
+      canvas.save();
+      canvas.clipRect(
+          Rect.fromLTWH(rect.left, rect.center.dy, rect.width, rect.height / 2));
+      canvas.drawOval(rect, paint);
+      final a = t * tau * 1.3;
+      final y = math.sin(a) * rect.height / 2;
+      if (y >= 0) {
+        canvas.drawCircle(
+            Offset(rect.center.dx + math.cos(a) * rect.width / 2,
+                rect.center.dy + y),
+            3.2,
+            Paint()..color = Colors.white);
+      }
+      canvas.restore();
+    }
   }
 
   @override
-  bool shouldRepaint(_PlanetRingPainter old) => old.t != t || old.color != color;
+  bool shouldRepaint(_PlanetPainter old) =>
+      old.t != t || old.farSide != farSide || old.skin != skin;
 }
 
 /// 球面流动纹理（横向数据流线随时间平移，裁剪在球内）。
 class _SphereFlowPainter extends CustomPainter {
-  _SphereFlowPainter({required this.t, required this.color, required Listenable repaint})
-      : super(repaint: repaint);
+  _SphereFlowPainter({required this.t, required this.color});
 
   final double t;
   final Color color;
