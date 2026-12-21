@@ -1,13 +1,21 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 
 import 'tech_theme.dart';
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 点击特效：全局涟漪 + 火花（根作用域一次包裹，任何位置的按下都会绽放）
+// 点击特效：触点小范围画面扭曲（快照透镜）+ 波纹样扩散环（根作用域一次包裹）。
+//
+// 复测修正（真机反馈）：旧实现的「6 火花」在视觉上呈齿轮形态；且 ticker 重启后
+// 帧时钟归零、涟漪出生时间戳仍是旧值 → 年龄被 clamp 成 0 → 特效先「卡住」再动。
+// 现改为每颗涟漪自带 Stopwatch 计龄（与时钟无关，绝不冻结），形态只有
+// 「透镜扭曲 + 正弦扰动的水波环」，无火花无齿轮无延迟。
 // ═══════════════════════════════════════════════════════════════════════════
 
 class TapRippleScope extends StatefulWidget {
@@ -23,34 +31,87 @@ class TapRippleScope extends StatefulWidget {
 }
 
 class _Ripple {
-  _Ripple(this.center, this.born);
+  _Ripple(this.center) : _sw = Stopwatch()..start();
   final Offset center;
-  final double born;
+  final Stopwatch _sw;
+
+  /// 触点处画面快照（扭曲透镜采样用）；捕捉异步完成前为 null（只画水波环）。
+  ui.Image? snapshot;
+
+  double get age => _sw.elapsedMicroseconds / 1e6;
 }
 
 class _TapRippleScopeState extends State<TapRippleScope>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker = createTicker(_tick);
   final List<_Ripple> _ripples = [];
-  double _now = 0;
+  final _boundaryKey = GlobalKey();
+
+  /// 帧时钟（Ticker 不是 Listenable，包一层给 painter 当 repaint 信号）。
+  final ChangeNotifier _frame = ChangeNotifier();
 
   void _onPointerDown(PointerDownEvent e) {
-    _ripples.add(_Ripple(e.localPosition, _now));
+    // 同屏最多保留两颗涟漪（快速连点丢最老的并回收快照，成本有界）
+    while (_ripples.length >= 2) {
+      final old = _ripples.removeAt(0);
+      old.snapshot?.dispose();
+      old.snapshot = null;
+    }
+    final r = _Ripple(e.localPosition);
+    _ripples.add(r);
+    _captureSnapshot(r);
     if (!_ticker.isActive) _ticker.start();
   }
 
+  /// 抓触点画面（低倍率一次抓帧，扭曲透镜采样）；失败/测试环境静默跳过。
+  Future<void> _captureSnapshot(_Ripple r) async {
+    if (_ripples.any((x) => x.snapshot != null)) return;
+    final renderObj = _boundaryKey.currentContext?.findRenderObject();
+    if (renderObj is! RenderRepaintBoundary || !renderObj.attached) return;
+    try {
+      final size = renderObj.size;
+      if (size.isEmpty) return;
+      // 低倍率（0.75x）抓帧：透镜采样够用且内存减半
+      final image = await renderObj.toImage(pixelRatio: 0.75);
+      if (!mounted || r.age > 0.5) {
+        image.dispose();
+        return;
+      }
+      setState(() => r.snapshot = image);
+    } catch (_) {
+      // 测试/host 环境 toImage 不可用：无快照只画水波环
+    }
+  }
+
   void _tick(Duration elapsed) {
-    _now = elapsed.inMicroseconds / 1e6;
-    _ripples.removeWhere((r) => _now - r.born > _RipplePainter.duration);
+    _disposeDeadRipples();
     if (_ripples.isEmpty) {
       _ticker.stop();
     }
     setState(() {});
+    _frame.notifyListeners();
+  }
+
+  void _disposeDeadRipples() {
+    for (var i = _ripples.length - 1; i >= 0; i--) {
+      final r = _ripples[i];
+      if (r.age > _RipplePainter.duration) {
+        r.snapshot?.dispose();
+        r.snapshot = null;
+        _ripples.removeAt(i);
+      }
+    }
   }
 
   @override
   void dispose() {
+    for (final r in _ripples) {
+      r.snapshot?.dispose();
+      r.snapshot = null;
+    }
+    _ripples.clear();
     _ticker.dispose();
+    _frame.dispose();
     super.dispose();
   }
 
@@ -63,12 +124,13 @@ class _TapRippleScopeState extends State<TapRippleScope>
       child: Stack(
         fit: StackFit.expand,
         children: [
-          widget.child,
+          RepaintBoundary(key: _boundaryKey, child: widget.child),
           Positioned.fill(
             child: IgnorePointer(
               child: RepaintBoundary(
                 child: CustomPaint(
-                  painter: _RipplePainter(_ripples, _now, color),
+                  painter: _RipplePainter(_ripples, color,
+                      repaint: _ripples.isNotEmpty ? _frame : null),
                 ),
               ),
             ),
@@ -80,64 +142,314 @@ class _TapRippleScopeState extends State<TapRippleScope>
 }
 
 class _RipplePainter extends CustomPainter {
-  _RipplePainter(this.ripples, this.now, this.color);
+  _RipplePainter(this.ripples, this.color, {Listenable? repaint})
+      : super(repaint: repaint);
 
-  static const duration = 0.68;
+  static const duration = 0.78; // 总时长
+  static const distortSpan = 0.42; // 扭曲透镜活跃期（前段）
+  static const lensRadius = 44.0; // 透镜半径
 
   final List<_Ripple> ripples;
-  final double now;
   final Color color;
+
+  /// 波纹环：r(θ) = 基线 + 两列行波叠加 → 边缘随角相位起伏的「水波」而非正圆。
+  static Path _waveRing(Offset c, double baseR, double amp, double t,
+      {int k1 = 7, int k2 = 11, double segments = 56}) {
+    final path = Path();
+    for (var i = 0; i <= segments; i++) {
+      final th = i / segments * math.pi * 2;
+      final r = baseR +
+          amp * math.sin(k1 * th - t * 5.2) +
+          amp * 0.45 * math.sin(k2 * th + t * 3.1);
+      final p = Offset(c.dx + math.cos(th) * r, c.dy + math.sin(th) * r);
+      i == 0 ? path.moveTo(p.dx, p.dy) : path.lineTo(p.dx, p.dy);
+    }
+    return path..close();
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
     for (final r in ripples) {
-      final raw = ((now - r.born) / duration).clamp(0.0, 1.0);
-      final e = Curves.easeOutCubic.transform(raw);
+      final age = r.age;
+      final raw = (age / duration).clamp(0.0, 1.0);
       final fade = 1 - raw;
-      // 扩散环
-      canvas.drawCircle(
-          r.center,
-          8 + 72 * e,
+
+      // ── 1. 触点小范围画面扭曲（快照透镜：放大 + 折射光环）──
+      final dp = (age / distortSpan).clamp(0.0, 1.0);
+      final snap = r.snapshot;
+      if (snap != null && dp < 1) {
+        final bulge = 1 + 0.11 * math.sin(dp * math.pi); // 中段放大最强
+        final lensR = lensRadius * (0.55 + 0.45 * Curves.easeOutQuad.transform(dp));
+        final waveEdge = 3.2 * (1 - dp);
+        final clip = _waveRing(r.center, lensR, waveEdge, age);
+        canvas.save();
+        canvas.clipPath(clip);
+        // 采样区（源）与落区（目标）：目标比源大 → 局部放大扭曲
+        final scale = snap.width / size.width; // 快照分辨率 → 逻辑像素
+        final srcRect = Rect.fromCircle(center: r.center, radius: lensR);
+        final src = Rect.fromLTRB(srcRect.left * scale, srcRect.top * scale,
+            srcRect.right * scale, srcRect.bottom * scale);
+        final dst =
+            Rect.fromCircle(center: r.center, radius: lensR * bulge);
+        canvas.drawImageRect(snap, src, dst, Paint());
+        // 折射亮环（透镜边缘的水膜高光）
+        canvas.drawPath(
+            _waveRing(r.center, lensR * 0.92, waveEdge * 0.8, age + 0.4),
+            Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.4
+              ..color = Colors.white.withValues(alpha: 0.35 * (1 - dp)));
+        canvas.restore();
+      }
+
+      // ── 2. 外圈扩散水波环（两道错拍，边缘行波扰动）──
+      final e1 = Curves.easeOutCubic.transform(raw);
+      final e2 = Curves.easeOutQuad.transform((age / (duration * 0.8)).clamp(0.0, 1.0));
+      canvas.drawPath(
+          _waveRing(r.center, 10 + 78 * e1, 4.5 * fade + 1.2, age),
           Paint()
-            ..color = color.withValues(alpha: 0.85 * fade)
             ..style = PaintingStyle.stroke
-            ..strokeWidth = 3 * (1 - raw) + 0.6);
-      // 第二道细环（错拍）
-      canvas.drawCircle(
-          r.center,
-          4 + 46 * Curves.easeOutQuad.transform(raw),
+            ..strokeWidth = 2.6 * (1 - raw) + 0.5
+            ..color = color.withValues(alpha: 0.8 * fade));
+      canvas.drawPath(
+          _waveRing(r.center, 6 + 52 * e2, 3.2 * fade + 0.8, age + 0.9),
           Paint()
-            ..color = Colors.white.withValues(alpha: 0.55 * fade)
             ..style = PaintingStyle.stroke
-            ..strokeWidth = 1);
-      // 柔光填充
+            ..strokeWidth = 1.1
+            ..color = Colors.white.withValues(alpha: 0.5 * fade));
+      // 柔光填充（随波纹环扩散）
       canvas.drawCircle(
           r.center,
-          40 * e,
+          34 + 30 * e1,
           Paint()
             ..shader = RadialGradient(colors: [
-              Colors.white.withValues(alpha: 0.16 * fade),
+              Colors.white.withValues(alpha: 0.12 * fade),
               color.withValues(alpha: 0),
-            ]).createShader(Rect.fromCircle(center: r.center, radius: 44)));
-      // 火花
-      for (var i = 0; i < 6; i++) {
-        final angle = i * math.pi / 3 + raw * 0.7;
-        final d = 12 + 50 * e;
-        canvas.drawCircle(
-            Offset(r.center.dx + math.cos(angle) * d, r.center.dy + math.sin(angle) * d),
-            2.2 * fade + 0.5,
-            Paint()..color = color.withValues(alpha: 0.9 * fade));
-      }
+            ]).createShader(Rect.fromCircle(center: r.center, radius: 70)));
     }
   }
 
   @override
-  bool shouldRepaint(_RipplePainter old) => old.now != now || old.color != color;
+  bool shouldRepaint(_RipplePainter old) => true;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 滑动特效：页面转场（每个平台一种入场方式）
+// 滑动特效：全局滚动物理（惯性回弹）+ 边缘触觉/辉光反馈 + 左缘滑动返回
 // ═══════════════════════════════════════════════════════════════════════════
+
+/// 全局滚动行为：iOS 式回弹物理（惯性）覆盖所有平台；overscroll 由
+/// [TechScrollFeedback] 提供边缘辉光 + 触觉（不用 Android 默认发光条）。
+class TechScrollBehavior extends MaterialScrollBehavior {
+  const TechScrollBehavior();
+
+  @override
+  ScrollPhysics getScrollPhysics(BuildContext context) =>
+      const BouncingScrollPhysics(decelerationRate: ScrollDecelerationRate.fast);
+
+  @override
+  Widget buildOverscrollIndicator(
+          BuildContext context, Widget child, ScrollableDetails details) =>
+      child; // 回弹物理自带 overshoot；边缘反馈交给 TechScrollFeedback
+}
+
+/// 列表/页面滑动「边缘反馈」：滚到上下边缘继续用力 → 触觉震动 + 边缘辉光条闪烁。
+/// 包在任意 Scrollable 外即可（也可全局包一层）。
+class TechScrollFeedback extends StatefulWidget {
+  const TechScrollFeedback({super.key, required this.child, this.color});
+
+  final Widget child;
+
+  /// 辉光色；null 时取主题主色。
+  final Color? color;
+
+  @override
+  State<TechScrollFeedback> createState() => _TechScrollFeedbackState();
+}
+
+class _TechScrollFeedbackState extends State<TechScrollFeedback>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _glow =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 520));
+  Duration _lastHaptic = Duration.zero;
+  final Stopwatch _hapticGate = Stopwatch()..start();
+
+  bool _feedback(ScrollNotification n, bool top) {
+    final atEdge = top
+        ? (n.metrics.pixels <= n.metrics.minScrollExtent)
+        : (n.metrics.pixels >= n.metrics.maxScrollExtent);
+    final pushing = top
+        ? (n.metrics.pixels < n.metrics.minScrollExtent + 0.5 ||
+            (n is OverscrollNotification && n.overscroll < 0))
+        : (n.metrics.pixels > n.metrics.maxScrollExtent - 0.5 ||
+            (n is OverscrollNotification && n.overscroll > 0));
+    if (!atEdge || !pushing) return false;
+    final now = _hapticGate.elapsed;
+    if (now - _lastHaptic < const Duration(milliseconds: 650)) return false;
+    _lastHaptic = now;
+    HapticFeedback.selectionClick();
+    if (!_glow.isAnimating) _glow.forward(from: 0);
+    return true;
+  }
+
+  @override
+  void dispose() {
+    _glow.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.color ?? Theme.of(context).colorScheme.primary;
+    return NotificationListener<ScrollNotification>(
+      onNotification: (n) {
+        if (n.depth != 0 || !n.metrics.hasContentDimensions) return false;
+        if (n is ScrollUpdateNotification ||
+            n is OverscrollNotification ||
+            n is ScrollEndNotification) {
+          _feedback(n, true);
+          _feedback(n, false);
+        }
+        return false;
+      },
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          widget.child,
+          // 顶/底边缘辉光（overscroll 时闪一下）
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: IgnorePointer(
+              child: AnimatedBuilder(
+                animation: _glow,
+                builder: (context, _) {
+                  final t = Curves.easeOutCubic.transform(1 - _glow.value);
+                  return Container(
+                    height: 40,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          color.withValues(alpha: 0.28 * t),
+                          color.withValues(alpha: 0),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 左缘滑动返回（iOS 同款）：从屏幕左缘 44px 内横向拖动 → 页面跟手位移，
+/// 松手超过 1/3 宽或高速甩出 → pop，否则弹回。包在推入页根部即可。
+class SwipeBackScope extends StatefulWidget {
+  const SwipeBackScope({super.key, required this.child, this.enabled = true});
+
+  final Widget child;
+
+  /// false 时禁用（根路由/无返回目标的页面）。
+  final bool enabled;
+
+  @override
+  State<SwipeBackScope> createState() => _SwipeBackScopeState();
+}
+
+class _SwipeBackScopeState extends State<SwipeBackScope>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 240))
+        ..addListener(() => setState(() {}));
+  double _dragDx = 0;
+  double _startDx = 0;
+  bool _dragging = false;
+
+  bool _canPop() {
+    final route = ModalRoute.of(context);
+    return route != null && route.isFirst == false && Navigator.of(context).canPop();
+  }
+
+  void _onDragEnd(DragEndDetails d) {
+    if (!_dragging) return;
+    _dragging = false;
+    final w = MediaQuery.sizeOf(context).width;
+    final v = d.velocity.pixelsPerSecond.dx;
+    final far = _dragDx > w * 0.30;
+    final fast = v > 900 && _dragDx > 24;
+    if (far || fast) {
+      // 先把页面推到位再 pop（pop 的反向转场接住动画）
+      _c.forward(from: (_dragDx / w).clamp(0.0, 1.0)).then((_) {
+        if (mounted && _canPop()) Navigator.of(context).maybePop();
+        _c.reset();
+        setState(() => _dragDx = 0);
+      });
+    } else {
+      _c.reverse(from: (_dragDx / w).clamp(0.0, 1.0)).then((_) {
+        if (mounted) setState(() => _dragDx = 0);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Widget child = widget.child;
+    final dx = _dragging ? _dragDx : _c.value * MediaQuery.sizeOf(context).width;
+    if (widget.enabled && dx > 0.5) {
+      child = Transform.translate(
+        offset: Offset(dx, 0),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.35),
+                blurRadius: 24,
+                offset: const Offset(-8, 0),
+              ),
+            ],
+          ),
+          child: child,
+        ),
+      );
+    }
+    if (!widget.enabled) return child;
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragStart: (d) {
+        if (!_canPop()) return;
+        if (d.localPosition.dx > 44) return; // 只认左缘起手
+        _dragging = true;
+        _startDx = d.localPosition.dx;
+        setState(() => _dragDx = 0);
+      },
+      onHorizontalDragUpdate: (d) {
+        if (!_dragging) return;
+        setState(() => _dragDx = math.max(0, d.localPosition.dx - _startDx + 44));
+      },
+      onHorizontalDragEnd: _onDragEnd,
+      onHorizontalDragCancel: () {
+        if (_dragging) {
+          _dragging = false;
+          _c.reverse(from: (_dragDx / MediaQuery.sizeOf(context).width).clamp(0.0, 1.0));
+        }
+      },
+      child: child,
+    );
+  }
+}
+
 
 enum PageMotion {
   /// 通用：从右滑入。
@@ -156,19 +468,21 @@ enum PageMotion {
   drop,
 }
 
-/// 推入页面（带平台专属转场）。
+/// 推入页面（带平台专属转场 + 左缘滑动返回手势）。
 Future<T?> pushPage<T>(
   BuildContext context,
   Widget page, {
   PageMotion motion = PageMotion.slide,
   bool opaque = true,
+  bool swipeBack = true,
 }) {
   return Navigator.of(context, rootNavigator: true).push<T>(PageRouteBuilder(
     opaque: opaque,
     barrierColor: null,
     transitionDuration: const Duration(milliseconds: 460),
     reverseTransitionDuration: const Duration(milliseconds: 320),
-    pageBuilder: (_, _, _) => page,
+    pageBuilder: (_, _, _) =>
+        swipeBack ? SwipeBackScope(child: page) : page,
     transitionsBuilder: (context, anim, _, child) {
       final t = CurvedAnimation(
         parent: anim,
