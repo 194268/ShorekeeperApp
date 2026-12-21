@@ -14,6 +14,7 @@ import '../../design/effects.dart';
 import '../../design/tech_background.dart';
 import '../../design/tech_theme.dart';
 import '../../state/app_controller.dart';
+import '../mascot_media.dart';
 import '../mascots.dart';
 import '../portal_button.dart';
 
@@ -152,13 +153,7 @@ class _DshShellState extends State<DshShell> {
                         color: const Color(0x142196F3),
                         border: Border.all(color: skin.primary.withValues(alpha: 0.6), width: 1),
                       ),
-                      child: MascotView(
-                        mascot: Mascot.whale,
-                        size: 34,
-                        headOnly: true,
-                        primary: skin.primary,
-                        accent: skin.accent,
-                      ),
+                      child: MascotMedia(mascot: Mascot.whale, size: 34, headOnly: true),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -434,8 +429,17 @@ class _ChatViewState extends State<_ChatView> {
       children: [
         _MetaStrip(store: store, skin: skin),
         Expanded(
-          child: Stack(
-            children: [
+          // 复测 #9：点开的会话框体视觉优化 —— 圆角玻璃面板收拢转录区
+          child: Container(
+            margin: const EdgeInsets.fromLTRB(10, 6, 10, 0),
+            decoration: BoxDecoration(
+              borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+              color: Colors.white.withValues(alpha: 0.03),
+              border: Border.all(color: const Color(0x265B9DFF), width: 0.7),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Stack(
+              children: [
               ListView.builder(
                 controller: _scroll,
                 padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
@@ -460,7 +464,7 @@ class _ChatViewState extends State<_ChatView> {
                 Align(
                   alignment: Alignment.bottomRight,
                   child: Padding(
-                    padding: const EdgeInsets.only(right: 14, bottom: 8),
+                    padding: const EdgeInsets.only(right: 8, bottom: 8),
                     child: BouncyPress(
                       scale: 0.9,
                       onTap: _scrollBottom,
@@ -473,8 +477,10 @@ class _ChatViewState extends State<_ChatView> {
                   ),
                 ),
             ],
+            ),
           ),
         ),
+        _ScheduleCard(store: store, skin: skin),
         _QueueStrip(store: store, skin: skin),
         _QuestionsCard(store: store, skin: skin),
         _JobsStrip(store: store, skin: skin),
@@ -1564,6 +1570,119 @@ class _QuestionPanelState extends State<_QuestionPanel> {
   }
 }
 
+/// 定时任务可收起框（复测 #9：学习 DSH web —— schedule/list 投影，
+/// 不再把定时任务的提示词全文模拟成用户输入气泡）。
+class _ScheduleCard extends StatelessWidget {
+  const _ScheduleCard({required this.store, required this.skin});
+
+  final DshStore store;
+  final PlatformSkin skin;
+
+  String _timing(Map<String, dynamic> r) {
+    final kind = r['kind']?.toString();
+    switch (kind) {
+      case 'after':
+        return '延迟 ${(r['afterSeconds'] ?? 0)} 秒';
+      case 'at':
+        return '一次：${_t(r['scheduledAt'])}';
+      case 'every':
+        return '每 ${(r['everySeconds'] ?? 0) ~/ 60} 分钟';
+      case 'daily':
+        return '每天 ${r['time'] ?? ''}（${r['timeZone'] ?? ''}）';
+      case 'weekly':
+        return '每周 ${(r['weekdays'] as List?)?.join(',') ?? ''} ${r['time'] ?? ''}';
+      case 'cron':
+        return 'cron ${r['expression'] ?? ''}';
+    }
+    return (kind == null || kind.isEmpty) ? '定时' : kind;
+  }
+
+  static String _t(Object? iso) {
+    final v = DateTime.tryParse(iso?.toString() ?? '');
+    if (v == null) return iso?.toString() ?? '';
+    final hh = v.hour.toString().padLeft(2, '0');
+    final mm = v.minute.toString().padLeft(2, '0');
+    return '${v.month}/${v.day} $hh:$mm';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = store.schedules;
+    if (items.isEmpty) return const SizedBox.shrink();
+    return Container(
+      decoration: const BoxDecoration(
+        border: Border(top: BorderSide(color: Color(0x145B9DFF), width: 0.6)),
+      ),
+      child: Column(
+        children: [
+          InkWell(
+            onTap: store.toggleSchedulesOpen,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Row(
+                children: [
+                  Icon(Icons.schedule_rounded, size: 13, color: skin.accent),
+                  const SizedBox(width: 7),
+                  Text('定时任务（${items.length}）',
+                      style: const TextStyle(color: Tech.inkDim, fontSize: 11.5, fontWeight: FontWeight.w600)),
+                  const Spacer(),
+                  AnimatedRotation(
+                    turns: store.schedulesOpen ? 0.5 : 0,
+                    duration: const Duration(milliseconds: 180),
+                    child: const Icon(Icons.expand_more_rounded, size: 15, color: Tech.inkFaint),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (store.schedulesOpen)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+              child: Column(
+                children: [
+                  for (final r in items)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(11),
+                        color: Colors.white.withValues(alpha: 0.05),
+                        border: Border.all(color: skin.accent.withValues(alpha: 0.3), width: 0.7),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(r['title']?.toString() ?? '任务',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(color: Tech.ink, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                                const SizedBox(height: 1),
+                                Text(_timing(r),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+                              ],
+                            ),
+                          ),
+                          InkWell(
+                            onTap: () => store.deleteSchedule(r['id']?.toString() ?? ''),
+                            child: const Icon(Icons.delete_outline_rounded, size: 15, color: Tech.bad),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class _JobsStrip extends StatelessWidget {
   const _JobsStrip({required this.store, required this.skin});
 
@@ -1839,8 +1958,12 @@ Future<void> _showModelSheet(BuildContext context, DshStore store) {
       animation: store,
       builder: (ctx, _) {
         final catalog = store.catalog;
-        final providers = catalog?['providers'];
-        final values = store.values['modelSelection'];
+        final groups = catalog?['groups'];
+        final sel = store.values['modelSelection'];
+        final selectedProvider = sel?['provider']?.toString() ??
+            (catalog?['default'] is Map<String, dynamic> ? (catalog?['default'] as Map<String, dynamic>)['provider']?.toString() : null);
+        final selectedModel = sel?['model']?.toString() ??
+            (catalog?['default'] is Map<String, dynamic> ? (catalog?['default'] as Map<String, dynamic>)['model']?.toString() : null);
         return SafeArea(
           child: DraggableScrollableSheet(
             expand: false,
@@ -1856,23 +1979,28 @@ Future<void> _showModelSheet(BuildContext context, DshStore store) {
                 Text('当前：${store.currentModel ?? '默认'}',
                     style: const TextStyle(color: Tech.inkDim, fontSize: 12)),
                 const SizedBox(height: 10),
-                if (providers is List)
-                  for (final p in providers)
-                    if (p is Map<String, dynamic>) ...[
+                // 复测 #9：模型选择对齐 DSH web —— catalog 形状为
+                // groups[{id(=provider), name, models[{id, name, reasoning{efforts}}}]}]，
+                // 当前选中来自 projections.values['modelSelection']（缺省用 catalog['default']）。
+                // 旧实现读不存在的 providers 键 → 永远空列表（摆设）。
+                if (groups is List)
+                  for (final g in groups)
+                    if (g is Map<String, dynamic>) ...[
                       Padding(
                         padding: const EdgeInsets.only(top: 8, bottom: 4),
                         child: Text(
-                          p['name']?.toString() ?? p['provider']?.toString() ?? '?',
+                          g['name']?.toString() ?? g['id']?.toString() ?? '?',
                           style: TextStyle(color: PlatformSkin.dsh.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
                         ),
                       ),
-                      for (final m in (p['models'] is List ? p['models'] as List : const []))
+                      for (final m in (g['models'] is List ? g['models'] as List : const []))
                         if (m is Map<String, dynamic>)
                           ListTile(
                             dense: true,
                             visualDensity: VisualDensity.compact,
                             leading: Icon(
-                              (values?['model']?.toString() == m['id']?.toString())
+                              (selectedModel == m['id']?.toString() &&
+                                      selectedProvider == g['id']?.toString())
                                   ? Icons.radio_button_checked
                                   : Icons.radio_button_off,
                               size: 16,
@@ -1886,9 +2014,12 @@ Future<void> _showModelSheet(BuildContext context, DshStore store) {
                                     maxLines: 1, overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(color: Tech.inkFaint, fontSize: 11)),
                             onTap: () => store.selectModel(
-                              provider: p['provider']?.toString() ?? '',
+                              provider: g['id']?.toString() ?? '',
                               model: m['id']?.toString() ?? '',
-                              effort: store.values['modelSelection']?['reasoningEffort']?.toString(),
+                              effort: store.values['modelSelection']?['reasoningEffort']?.toString() ??
+                                  (m['reasoning'] is Map<String, dynamic>
+                                      ? ((m['reasoning'] as Map<String, dynamic>)['defaultEffort'] ?? (m['reasoning'] as Map<String, dynamic>)['defaultEffortId'])?.toString()
+                                      : null),
                             ),
                           ),
                     ]
@@ -1898,8 +2029,8 @@ Future<void> _showModelSheet(BuildContext context, DshStore store) {
                     child: Text('模型目录加载中 / 不可用', style: TextStyle(color: Tech.inkDim, fontSize: 12.5)),
                   ),
                 // 思考强度
-                if ((values?['reasoningEffortOptions'] as List?)?.isNotEmpty == true ||
-                    store.values['modelSelection'] != null) ...[
+                if ((sel?['reasoningEffortOptions'] as List?)?.isNotEmpty == true ||
+                    sel != null) ...[
                   const SizedBox(height: 8),
                   const Text('思考强度', style: TextStyle(color: Tech.ink, fontSize: 14, fontWeight: FontWeight.w600)),
                   const SizedBox(height: 6),

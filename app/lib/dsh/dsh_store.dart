@@ -149,6 +149,10 @@ class DshStore extends ChangeNotifier {
   Map<String, dynamic> values = const {};
   List<DshApproval> approvals = [];
   List<Map<String, dynamic>> jobs = const [];
+
+  /// 定时任务（schedule/list；复测需求：做成可收起框，不再全文模拟用户输入）。
+  List<Map<String, dynamic>> schedules = const [];
+  bool schedulesOpen = false;
   Map<String, dynamic>? catalog;
   List<Map<String, dynamic>> presets = const [];
   List<Map<String, dynamic>> permissionPresets = const [];
@@ -330,8 +334,14 @@ class DshStore extends ChangeNotifier {
   }
 
   /// 侧栏主列表：非空白、未归档、非子智能体会话；置顶优先，其后按最近活动。
+  /// 复测修复：旧实现漏掉 archived 集合过滤（归档会话仍出现在主列表）。
   List<DshSessionRow> get mainSessions {
-    final list = rows.where((r) => !r.archivedLike && !pinned.contains(r.sessionId)).toList()
+    final list = rows
+        .where((r) =>
+            !r.archivedLike &&
+            !archived.contains(r.sessionId) &&
+            !pinned.contains(r.sessionId))
+        .toList()
       ..sort((a, b) => (b.updatedAtMs ?? 0).compareTo(a.updatedAtMs ?? 0));
     final pins = rows.where((r) => pinned.contains(r.sessionId)).toList()
       ..sort((a, b) => (b.updatedAtMs ?? 0).compareTo(a.updatedAtMs ?? 0));
@@ -439,6 +449,7 @@ class DshStore extends ChangeNotifier {
     });
     unawaited(refreshProjections());
     unawaited(refreshJobs());
+    unawaited(refreshSchedules());
   }
 
   Future<void> close({bool keepActive = false}) async {
@@ -516,6 +527,7 @@ class DshStore extends ChangeNotifier {
         live = null;
         unawaited(refreshProjections());
         unawaited(refreshJobs());
+        unawaited(refreshSchedules());
       case 'job/registered' || 'job/settled':
         unawaited(refreshJobs());
       case 'session/title':
@@ -1012,6 +1024,39 @@ class DshStore extends ChangeNotifier {
         if (id == null) return;
         await _need().putMessageFeedback(id, messageId, positive: positive, note: note, version: version);
       }, ok: positive ? '已点赞' : '已点踩', fail: '反馈失败');
+
+  /// 定时任务：schedule/list（复测 #9）。
+  Future<void> refreshSchedules() async {
+    final c = _client;
+    final id = active;
+    if (c == null || id == null || !c.hasAuth) {
+      schedules = const [];
+      return;
+    }
+    try {
+      final rows = await c.scheduleList(id);
+      schedules = [
+        for (final r in rows)
+          if (r is Map<String, dynamic>) r,
+      ];
+      _notify(null);
+    } catch (e) {
+      _log('schedule/list failed: $e');
+      schedules = const [];
+    }
+  }
+
+  Future<bool> deleteSchedule(String id) => run(() async {
+        final sid = active;
+        if (sid == null) return;
+        await _need().scheduleDelete(sid, id);
+        await refreshSchedules();
+      }, ok: '已删除定时任务', fail: '删除定时任务失败');
+
+  void toggleSchedulesOpen() {
+    schedulesOpen = !schedulesOpen;
+    _notify(null);
+  }
 
   Future<bool> killJob(String jobId) => run(() async {
         await _need().killJob(active!, jobId);
