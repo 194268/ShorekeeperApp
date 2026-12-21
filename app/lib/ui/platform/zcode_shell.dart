@@ -11,6 +11,7 @@ import '../../design/effects.dart';
 import '../../design/tech_background.dart';
 import '../../design/tech_theme.dart';
 import '../../state/app_controller.dart';
+import '../mascot_media.dart';
 import '../mascots.dart';
 import '../portal_button.dart';
 
@@ -92,7 +93,6 @@ class _ZcodeShellState extends State<ZcodeShell> {
   }
 
   PreferredSizeWidget _chrome() {
-    const skin = PlatformSkin.zcode;
     return PreferredSize(
       preferredSize: const Size.fromHeight(56),
       child: Container(
@@ -119,8 +119,7 @@ class _ZcodeShellState extends State<ZcodeShell> {
                     color: Colors.white.withValues(alpha: 0.06),
                     border: Border.all(color: Colors.white.withValues(alpha: 0.35), width: 1),
                   ),
-                  child: MascotView(mascot: Mascot.catfox, size: 34, headOnly: true,
-                      primary: Colors.white, accent: Color(0xFF38BDF8)),
+                  child: MascotMedia(mascot: Mascot.catfox, size: 34, headOnly: true),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
@@ -219,7 +218,7 @@ class _LoginViewState extends State<_LoginView> {
               SizedBox(
                 width: 118,
                 height: 118,
-                child: MascotView(mascot: Mascot.catfox, size: 118, primary: Colors.white, accent: skin.accent),
+                child: MascotMedia(mascot: Mascot.catfox, size: 118),
               ),
               const SizedBox(height: 8),
               const Center(
@@ -507,14 +506,13 @@ class _EmptyChat extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const skin = PlatformSkin.zcode;
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           SizedBox.square(
             dimension: 140,
-            child: MascotView(mascot: Mascot.catfox, size: 140, primary: Colors.white, accent: skin.accent),
+            child: MascotMedia(mascot: Mascot.catfox, size: 140),
           ),
           const SizedBox(height: 12),
           const Text('墨狐已就位', style: TextStyle(color: Color(0xFFF2F2F3), fontSize: 18, fontWeight: FontWeight.w700)),

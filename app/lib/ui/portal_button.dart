@@ -2,6 +2,7 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 
+import 'mascot_media.dart';
 import 'mascots.dart';
 
 import '../design/effects.dart';
@@ -119,7 +120,7 @@ class PlatformTopBar extends StatelessWidget {
                 leading ?? PortalButton(color: skin.accent),
                 const SizedBox(width: 8),
                 if (mascot != null)
-                  MascotView(mascot: mascot!, size: 30, animate: false, primary: skin.primary, accent: skin.accent),
+                  MascotMedia(mascot: mascot!, size: 30),
                 const SizedBox(width: 8),
                 Expanded(
                   child: BouncyPress(
