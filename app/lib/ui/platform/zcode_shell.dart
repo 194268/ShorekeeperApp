@@ -8,6 +8,7 @@ import 'package:zcode_client/zcode_client.dart';
 import '../../adapters/zcode_adapter.dart';
 import '../../adapters/zcode_v4_state.dart';
 import '../../design/effects.dart';
+import '../../design/flow_border.dart';
 import '../../design/tech_background.dart';
 import '../../design/tech_theme.dart';
 import '../../state/app_controller.dart';
@@ -75,7 +76,8 @@ class _ZcodeShellState extends State<ZcodeShell> {
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: _chrome(),
-        body: ValueListenableBuilder(
+        body: TechFlowClock(
+        child: ValueListenableBuilder(
           valueListenable: zc.status,
           builder: (context, status, _) {
             final logged = status.auth == AuthState.authenticated || zc.hasJwt;
@@ -87,6 +89,7 @@ class _ZcodeShellState extends State<ZcodeShell> {
               setActive: (s) => setState(() => _active = s),
             );
           },
+        ),
         ),
       ),
     );
@@ -575,6 +578,7 @@ class _V4ChatViewState extends State<_V4ChatView> {
 
   @override
   Widget build(BuildContext context) {
+    final skin = PlatformSkin.zcode;
     final state = zc.v4StateOf(widget.sessionId);
     final rows = state == null ? const <V4Row>[] : (state.rows.toList()..sort((a, b) => a.rowId.compareTo(b.rowId)));
     final interactions = state?.pendingInteractions ?? const <V4Interaction>[];
@@ -611,7 +615,9 @@ class _V4ChatViewState extends State<_V4ChatView> {
           ),
         ),
         Expanded(
-          child: ListView.builder(
+          child: TechScrollFeedback(
+            color: skin.accent,
+            child: ListView.builder(
             controller: _scroll,
             padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
             itemCount: rows.length + interactions.length + 1,
@@ -622,6 +628,7 @@ class _V4ChatViewState extends State<_V4ChatView> {
               }
               return const SizedBox(height: 10);
             },
+          ),
           ),
         ),
         if (queue.isNotEmpty) _QueueStripZ(queue: queue, zc: zc, sessionId: widget.sessionId),
@@ -744,9 +751,14 @@ class _InkBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 复测 #4：流动边框（墨黑白皮肤 → 白墨流光）
     return Align(
       alignment: Alignment.centerRight,
-      child: Container(
+      child: TechFlowBorder(
+        color: const Color(0xFFF2F2F3),
+        radius: 15,
+        intensity: 0.7,
+        child: Container(
         margin: const EdgeInsets.only(left: 40, top: 4, bottom: 4),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
         constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.8),
@@ -759,6 +771,7 @@ class _InkBubble extends StatelessWidget {
         ),
         child: SelectableText(text,
             style: const TextStyle(color: Color(0xFF0A0A0B), fontSize: 14, height: 1.45)),
+        ),
       ),
     );
   }
@@ -772,12 +785,22 @@ class _WhiteBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 复测 #4：助手行也收进框体 + 流动边框
     return Align(
       alignment: Alignment.centerLeft,
-      child: Container(
+      child: TechFlowBorder(
+        color: Tech.inkDim,
+        radius: 14,
+        intensity: 0.5,
+        child: Container(
         margin: const EdgeInsets.only(right: 30, top: 3, bottom: 3),
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.9),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.04),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.14), width: 0.7),
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -791,6 +814,7 @@ class _WhiteBubble extends StatelessWidget {
                 decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFF38BDF8)),
               ),
           ],
+        ),
         ),
       ),
     );

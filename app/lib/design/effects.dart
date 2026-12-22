@@ -41,6 +41,11 @@ class _Ripple {
   double get age => _sw.elapsedMicroseconds / 1e6;
 }
 
+/// 帧时钟（notifyListeners 受保护 → 包一层公开口）。
+class _FrameClock extends ChangeNotifier {
+  void tick() => notifyListeners();
+}
+
 class _TapRippleScopeState extends State<TapRippleScope>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker = createTicker(_tick);
@@ -48,7 +53,7 @@ class _TapRippleScopeState extends State<TapRippleScope>
   final _boundaryKey = GlobalKey();
 
   /// 帧时钟（Ticker 不是 Listenable，包一层给 painter 当 repaint 信号）。
-  final ChangeNotifier _frame = ChangeNotifier();
+  final _FrameClock _frame = _FrameClock();
 
   void _onPointerDown(PointerDownEvent e) {
     // 同屏最多保留两颗涟漪（快速连点丢最老的并回收快照，成本有界）
@@ -89,7 +94,7 @@ class _TapRippleScopeState extends State<TapRippleScope>
       _ticker.stop();
     }
     setState(() {});
-    _frame.notifyListeners();
+    _frame.tick();
   }
 
   void _disposeDeadRipples() {
@@ -342,14 +347,45 @@ class _TechScrollFeedbackState extends State<TechScrollFeedback>
               ),
             ),
           ),
+          Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            child: IgnorePointer(
+              child: AnimatedBuilder(
+                animation: _glow,
+                builder: (context, _) {
+                  final t = Curves.easeOutCubic.transform(1 - _glow.value);
+                  return Container(
+                    height: 36,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.bottomCenter,
+                        end: Alignment.topCenter,
+                        colors: [
+                          color.withValues(alpha: 0.22 * t),
+                          color.withValues(alpha: 0),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
 }
 
-/// 左缘滑动返回（iOS 同款）：从屏幕左缘 44px 内横向拖动 → 页面跟手位移，
-/// 松手超过 1/3 宽或高速甩出 → pop，否则弹回。包在推入页根部即可。
+/// 左缘滑动返回（iOS 同款）：从屏幕左缘 56px 内横向拖动 → 页面跟手位移 +
+/// 触发瞬间轻触觉，松手超过 1/3 宽或高速甩出 → pop，否则弹回。
+///
+/// 复测 #2 根因修复：旧实现用 GestureDetector 的 onHorizontalDrag* ——
+/// 手势竞技场里会被页面内部的横向手势（轮播/Drawer 边缘拖拽）抢走，
+/// 用户完全无感。现在改为**原始指针跟踪**（Listener，不参与竞技场）：
+/// 自判「横向位移显著大于纵向」才激活，纵向滚动完全不受影响。
 class SwipeBackScope extends StatefulWidget {
   const SwipeBackScope({super.key, required this.child, this.enabled = true});
 
@@ -368,23 +404,61 @@ class _SwipeBackScopeState extends State<SwipeBackScope>
       AnimationController(vsync: this, duration: const Duration(milliseconds: 240))
         ..addListener(() => setState(() {}));
   double _dragDx = 0;
-  double _startDx = 0;
+  Offset _start = Offset.zero;
+  bool _candidate = false; // 指针按住且起手在左缘
   bool _dragging = false;
+
+  static const _edgeZone = 56.0;
+  static const _activateDx = 14.0;
 
   bool _canPop() {
     final route = ModalRoute.of(context);
     return route != null && route.isFirst == false && Navigator.of(context).canPop();
   }
 
-  void _onDragEnd(DragEndDetails d) {
-    if (!_dragging) return;
+  void _onDown(PointerDownEvent e) {
+    if (!widget.enabled || !_canPop()) return;
+    _candidate = e.localPosition.dx <= _edgeZone;
+    if (_candidate) _start = e.localPosition;
+  }
+
+  void _onMove(PointerMoveEvent e) {
+    if (!_candidate || _dragging) {
+      if (_dragging) _applyDrag(e);
+      return;
+    }
+    final dx = e.localPosition.dx - _start.dx;
+    final dy = e.localPosition.dy - _start.dy;
+    if (dy.abs() > dx.abs() * 1.2 && dy.abs() > 12) {
+      // 纵向意图 → 放弃（让列表滚动）
+      _candidate = false;
+      return;
+    }
+    if (dx > _activateDx) {
+      _dragging = true;
+      HapticFeedback.lightImpact();
+      _applyDrag(e);
+    }
+  }
+
+  void _applyDrag(PointerMoveEvent e) {
+    final inset = _edgeZone - _start.dx; // 起手越靠内，位移起步越靠后
+    setState(() {
+      _dragDx = math.max(0, e.localPosition.dx - _start.dx + inset);
+    });
+  }
+
+  void _finish(double velocityDx) {
+    if (!_dragging) {
+      _candidate = false;
+      return;
+    }
+    _candidate = false;
     _dragging = false;
     final w = MediaQuery.sizeOf(context).width;
-    final v = d.velocity.pixelsPerSecond.dx;
     final far = _dragDx > w * 0.30;
-    final fast = v > 900 && _dragDx > 24;
+    final fast = velocityDx > 900 && _dragDx > 24;
     if (far || fast) {
-      // 先把页面推到位再 pop（pop 的反向转场接住动画）
       _c.forward(from: (_dragDx / w).clamp(0.0, 1.0)).then((_) {
         if (mounted && _canPop()) Navigator.of(context).maybePop();
         _c.reset();
@@ -425,25 +499,18 @@ class _SwipeBackScopeState extends State<SwipeBackScope>
       );
     }
     if (!widget.enabled) return child;
-    return GestureDetector(
+    return Listener(
       behavior: HitTestBehavior.translucent,
-      onHorizontalDragStart: (d) {
-        if (!_canPop()) return;
-        if (d.localPosition.dx > 44) return; // 只认左缘起手
-        _dragging = true;
-        _startDx = d.localPosition.dx;
-        setState(() => _dragDx = 0);
-      },
-      onHorizontalDragUpdate: (d) {
-        if (!_dragging) return;
-        setState(() => _dragDx = math.max(0, d.localPosition.dx - _startDx + 44));
-      },
-      onHorizontalDragEnd: _onDragEnd,
-      onHorizontalDragCancel: () {
+      onPointerDown: _onDown,
+      onPointerMove: _onMove,
+      onPointerUp: (e) => _finish(0),
+      onPointerCancel: (e) {
         if (_dragging) {
           _dragging = false;
+          _candidate = false;
           _c.reverse(from: (_dragDx / MediaQuery.sizeOf(context).width).clamp(0.0, 1.0));
         }
+        _candidate = false;
       },
       child: child,
     );

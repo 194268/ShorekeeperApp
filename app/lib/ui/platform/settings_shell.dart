@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
 
-import '../../adapters/dsh_adapter.dart';
 import '../../design/effects.dart';
 import '../../design/tech_background.dart';
 import '../../design/tech_theme.dart';

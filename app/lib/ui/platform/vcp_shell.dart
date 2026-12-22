@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../../design/effects.dart';
+import '../../design/flow_border.dart';
 import '../../state/app_controller.dart';
 import '../../vcp/vcp_bridge_client.dart';
 import '../mascot_media.dart';
@@ -203,6 +204,35 @@ class _VcpShellState extends State<VcpShell> {
     }
   }
 
+  /// 复测 #3：删除回复已实现（桥 v0.3.8 /api/delete）。
+  Future<void> _deleteMessage(VcpMessage m) async {
+    final sure = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除回复'),
+        content: Text(m.isUser
+            ? '删除这条用户消息及其后的全部回复？（后续回复失去上下文基础）'
+            : '删除这条守岸人回复？'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFFFF5C7A)),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (sure != true) return;
+    try {
+      await _bridge.deleteMessage(m.id);
+      if (mounted) setState(() => _error = null);
+      _toast('已删除');
+    } catch (e) {
+      if (mounted) setState(() => _error = '删除失败：$e（需桥 ≥ v0.3.8）');
+    }
+  }
+
   Future<void> _switchTopic(VcpTopic t) async {
     try {
       await _bridge.switchTopic(t.id);
@@ -341,7 +371,8 @@ class _VcpShellState extends State<VcpShell> {
             ),
           ),
         ),
-        body: SafeArea(
+        body: TechFlowClock(
+          child: SafeArea(
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -424,17 +455,16 @@ class _VcpShellState extends State<VcpShell> {
             ],
           ),
         ),
+        ),
       ),
     );
   }
 
   /// 输入栏上缘的浪花分隔条（复测 #7：聊天框动态浪花）。
   Widget _waveDivider() {
-    return SizedBox(
+    return const SizedBox(
       height: 10,
-      child: RepaintBoundary(
-        child: CustomPaint(painter: _WaveDividerPainter(color: cyan)),
-      ),
+      child: RepaintBoundary(child: WaveDivider()),
     );
   }
 
@@ -445,7 +475,12 @@ class _VcpShellState extends State<VcpShell> {
       child: BouncyPress(
         scale: 0.985,
         onLongPress: () => _messageActions(m),
-        child: Container(
+        // 复测 #4：流动边框（用户=青，守岸人=紫）
+        child: TechFlowBorder(
+          color: isUser ? cyan : const Color(0xFF8B7CFF),
+          radius: 16,
+          intensity: isUser ? 0.9 : 0.6,
+          child: Container(
           margin: const EdgeInsets.symmetric(vertical: 5),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.86),
@@ -469,7 +504,14 @@ class _VcpShellState extends State<VcpShell> {
             ),
           ),
           // 复测 #6：工具调用折叠框 + 表情包图片 + HTML 标签（Markdown）
-          child: VcpMessageBody(content: m.content, isUser: isUser, bridge: _bridge),
+          // 复测 #5：消息附件（图片附件真渲染）
+          child: VcpMessageBody(
+            content: m.content,
+            isUser: isUser,
+            bridge: _bridge,
+            attachments: m.attachments,
+          ),
+        ),
         ),
       ),
     );
@@ -516,8 +558,11 @@ class _VcpShellState extends State<VcpShell> {
                 Navigator.pop(ctx);
                 _regen();
               }, note: m.isUser ? '对最近一条回复重新生成' : null),
-              _actionTile(ctx, Icons.delete_outline_rounded, '删除回复', null,
-                  note: '桥（ShorekeeperWeb v0.3.7）未提供删除端点，暂不可用'),
+              // 复测 #3：删除已实现（桥 /api/delete）
+              _actionTile(ctx, Icons.delete_outline_rounded, '删除回复', () {
+                Navigator.pop(ctx);
+                _deleteMessage(m);
+              }),
             ],
           ),
         ),
@@ -744,11 +789,13 @@ class VcpMessageBody extends StatelessWidget {
     required this.content,
     required this.isUser,
     required this.bridge,
+    this.attachments = const [],
   });
 
   final String content;
   final bool isUser;
   final VcpBridgeClient bridge;
+  final List<VcpAttachment> attachments;
 
   static const _trS = '<<<[TOOL_REQUEST]>>>';
   static const _trE = '<<<[END_TOOL_REQUEST]>>>';
@@ -763,6 +810,12 @@ class VcpMessageBody extends StatelessWidget {
     (RegExp('<br\\s*/?>', caseSensitive: false), '\n'),
   ];
 
+  /// 复测 #5：表情包/插图的真实形状 —— `<img src="http://localhost:6005/pw=…">`。
+  /// 先把 img 标签转成 Markdown 图片（再剥其余标签），src 交 [_proxyFor] 代理。
+  static final _imgTag = RegExp(
+      r'''<img\s[^>]*?src=["']([^"']+)["'][^>]*>''',
+      caseSensitive: false);
+
   static String _preprocessHtml(String raw) {
     String sub(String rep, Match m) {
       var r = rep;
@@ -773,18 +826,52 @@ class VcpMessageBody extends StatelessWidget {
     }
 
     var out = raw;
+    // 1) <img> → markdown 图片（保留 src 原样；大小属性丢弃）
+    out = out.replaceAllMapped(_imgTag, (m) => '\n![图片](${m.group(1)})\n');
+    // 2) 其余标签
     for (final (re, rep) in _htmlRules) {
       out = out.replaceAllMapped(re, (m) => sub(rep, m));
     }
-    // 其余残留标签剥壳（保留内文，不显示 <>）
+    // 3) 残留标签剥壳（保留内文，不显示 <>）
     out = out.replaceAllMapped(RegExp('</?[a-zA-Z][^>]{0,80}>'), (m) => '');
     return out;
   }
 
-  /// 表情包/本地图片：`file://` → 桥 `/file?path=` 代理（LOCAL_ALLOWED=VCPChat）。
+  /// 复测 #5：图片地址解析（全部走桥）——
+  /// - `file://D:\…` → 桥 `/file?path=`（serveLocal，LOCAL_ALLOWED=VCPChat）
+  /// - `http://localhost:6005/pw=…/images/…` → 桥 `/img?path=`（proxyImg → :6005）
+  /// - 其余 http(s) 直连
+  static Widget _imgPlaceholder() => SizedBox(
+        width: 120,
+        height: 90,
+        child: Center(
+          child: SizedBox(
+            width: 18,
+            height: 18,
+            child: CircularProgressIndicator(
+                strokeWidth: 2, color: const Color(0xFF4FD8FF)),
+          ),
+        ),
+      );
+
   Uri? _proxyFor(String src) {
     if (src.startsWith('http://') || src.startsWith('https://')) {
-      return Uri.tryParse(src);
+      final u = Uri.tryParse(src);
+      if (u == null) return null;
+      final host = u.host.toLowerCase();
+      final isLocalVcp =
+          (host == 'localhost' || host == '127.0.0.1') && u.port == 6005;
+      if (!isLocalVcp) return u;
+      final base = bridge.baseUrlProvider();
+      if (base == null || base.isEmpty) return null;
+      final b = Uri.parse(base);
+      return Uri(
+        scheme: b.scheme.isEmpty ? 'http' : b.scheme,
+        host: b.host,
+        port: b.port == 0 ? 7777 : b.port,
+        path: '/img',
+        queryParameters: {'path': u.path},
+      );
     }
     if (src.startsWith('file://')) {
       final base = bridge.baseUrlProvider();
@@ -832,7 +919,61 @@ class VcpMessageBody extends StatelessWidget {
           p.isTool
               ? VcpToolCard(raw: p.text, title: p.title!)
               : _markdown(context, p.text),
+        // 复测 #5：附件（图片真渲染；其余显示文件名）
+        for (final a in attachments)
+          a.isImage
+              ? Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 180, maxHeight: 180),
+                      child: Builder(builder: (context) {
+                        final u = _proxyFor(a.src);
+                        if (u == null) return _fileChip(a);
+                        return Image.network(
+                          u.toString(),
+                          fit: BoxFit.contain,
+                          loadingBuilder: (c, child, p) =>
+                              p == null ? child : _imgPlaceholder(),
+                          errorBuilder: (_, _, _) => _fileChip(a),
+                        );
+                      }),
+                    ),
+                  ),
+                )
+              : Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: _fileChip(a),
+                ),
       ],
+    );
+  }
+
+  Widget _fileChip(VcpAttachment a) {
+    return Container(
+      margin: const EdgeInsets.only(top: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(8),
+        color: Colors.white.withValues(alpha: 0.06),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.12), width: 0.7),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.insert_drive_file_rounded, size: 13, color: Color(0xFF8CA6C9)),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              a.name.isEmpty ? '附件' : a.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Color(0xFF8CA6C9), fontSize: 11),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -889,19 +1030,24 @@ class VcpMessageBody extends StatelessWidget {
                     fontSize: 12.5)),
           );
         }
-        // 表情包贴图（桥 /file 代理）
+        // 复测 #5：表情包贴图（桥 /img、/file 代理）——
+        // loadingBuilder 兜住慢图；错误时给出可读文案而非破图。
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(10),
-            child: Image.network(
-              proxied.toString(),
-              width: 132,
-              fit: BoxFit.contain,
-              errorBuilder: (_, _, _) => Text(alt ?? '[表情包加载失败]',
-                  style: TextStyle(
-                      color: const Color(0xFFC9DCF2).withValues(alpha: 0.7),
-                      fontSize: 12)),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: 180, maxHeight: 180),
+              child: Image.network(
+                proxied.toString(),
+                fit: BoxFit.contain,
+                loadingBuilder: (context, child, progress) =>
+                    progress == null ? child : _imgPlaceholder(),
+                errorBuilder: (_, _, _) => Text('[图片加载失败：$proxied]',
+                    style: TextStyle(
+                        color: const Color(0xFFC9DCF2).withValues(alpha: 0.7),
+                        fontSize: 11)),
+              ),
             ),
           ),
         );
@@ -1011,7 +1157,7 @@ class VcpAmbient extends StatefulWidget {
 
 class _VcpAmbientState extends State<VcpAmbient> with SingleTickerProviderStateMixin {
   late final Ticker _ticker = createTicker(_tick);
-  final ChangeNotifier _frame = ChangeNotifier();
+  final _FrameClock _frame = _FrameClock();
   double _t = 0;
   Duration _last = Duration.zero;
 
@@ -1025,7 +1171,7 @@ class _VcpAmbientState extends State<VcpAmbient> with SingleTickerProviderStateM
     if (elapsed - _last < const Duration(milliseconds: 33)) return;
     _t += (elapsed - _last).inMicroseconds / 1e6;
     _last = elapsed;
-    _frame.notifyListeners();
+    _frame.tick();
   }
 
   @override
@@ -1051,12 +1197,13 @@ class _VcpAmbientPainter extends CustomPainter {
     final w = size.width, h = size.height;
     const cyan = Color(0xFF4FD8FF);
 
-    // 1. 纵向数据流（6 条竖向流动光带）
+    // 1. 纵向数据流（复测 #6：真机上旧参数（α0.14/1.4px）几乎不可感知，
+    //    判定为「静态背景」。这里整体提亮：双段光带 + 更高 alpha）
     for (var i = 0; i < 6; i++) {
       final x = w * (0.08 + 0.16 * i) + math.sin(t * 0.4 + i * 2.1) * 8;
       final speed = 0.05 + (i % 3) * 0.02;
       final p = (t * speed + i * 0.31) % 1.0;
-      final seg = h * 0.16;
+      final seg = h * 0.20;
       final y = h * (1.15 - p * 1.3);
       canvas.drawLine(
           Offset(x, y),
@@ -1067,11 +1214,21 @@ class _VcpAmbientPainter extends CustomPainter {
               end: Alignment.bottomCenter,
               colors: [
                 cyan.withValues(alpha: 0),
-                cyan.withValues(alpha: 0.14),
+                cyan.withValues(alpha: 0.34),
                 cyan.withValues(alpha: 0),
               ],
-            ).createShader(Rect.fromLTWH(x - 1, y, 2, seg))
-            ..strokeWidth = 1.4);
+            ).createShader(Rect.fromLTWH(x - 1, y, 3, seg))
+            ..strokeWidth = 2.2);
+      // 每条流的奔跑亮头
+      final hy = h * (1.15 - p * 1.3);
+      canvas.drawCircle(
+          Offset(x, hy),
+          2.2,
+          Paint()
+            ..shader = RadialGradient(colors: [
+              Colors.white.withValues(alpha: 0.8),
+              cyan.withValues(alpha: 0),
+            ]).createShader(Rect.fromCircle(center: Offset(x, hy), radius: 8)));
     }
 
     // 2. 上升微粒（星尘）
@@ -1081,10 +1238,10 @@ class _VcpAmbientPainter extends CustomPainter {
       final p = (t * speed + seed) % 1.0;
       final px = w * (((i * 0.37 + 0.11) % 1.0)) + math.sin(t * 0.5 + i) * 12;
       final py = h * (1.05 - p * 1.1);
-      final a = math.sin(p * math.pi) * 0.4;
+      final a = math.sin(p * math.pi) * 0.6;
       canvas.drawCircle(
           Offset(px, py),
-          0.8 + (i % 4) * 0.5,
+          1.0 + (i % 4) * 0.7,
           Paint()
             ..color = (i.isEven ? cyan : Colors.white).withValues(alpha: a));
     }
@@ -1092,7 +1249,7 @@ class _VcpAmbientPainter extends CustomPainter {
     // 3. 底部两道波线 + 浪尖泡沫
     for (var j = 0; j < 2; j++) {
       final base = h * (0.965 - j * 0.03);
-      final amp = h * 0.012;
+      final amp = h * 0.014;
       final path = Path();
       const steps = 44;
       Offset at(double u) => Offset(
@@ -1106,18 +1263,18 @@ class _VcpAmbientPainter extends CustomPainter {
           path,
           Paint()
             ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.2 - j * 0.4
-            ..color = cyan.withValues(alpha: 0.30 - j * 0.12));
+            ..strokeWidth = 1.8 - j * 0.5
+            ..color = cyan.withValues(alpha: 0.55 - j * 0.18));
       for (var s = 0; s <= steps; s += 4) {
         final u = s / steps;
         final p = at(u);
         final crest = math.sin(u * 6 * math.pi + t * 1.1 + j * 1.7);
-        if (crest > 0.86) {
+        if (crest > 0.75) {
           canvas.drawCircle(
               p,
-              1.3 * (crest - 0.8) * 6,
+              1.6 * (crest - 0.7) * 6,
               Paint()
-                ..color = Colors.white.withValues(alpha: 0.5 * (crest - 0.8) * 5));
+                ..color = Colors.white.withValues(alpha: 0.75 * (crest - 0.7) * 5));
         }
       }
     }
@@ -1127,15 +1284,65 @@ class _VcpAmbientPainter extends CustomPainter {
   bool shouldRepaint(_VcpAmbientPainter old) => true;
 }
 
-/// 浪花分隔条 painter（输入栏上缘；30fps 随 VcpAmbient 同源时钟刷新由帧回调驱动）。
-class _WaveDividerPainter extends CustomPainter {
-  _WaveDividerPainter({required this.color});
+/// 浪花分隔条（自驱动 30fps 时钟；复测 #6 修复：旧实现挂在「整页每帧重建」
+/// 上，页面不再全页重建后它就画死了一帧 —— 现在自带 ticker 永续波动）。
+class WaveDivider extends StatefulWidget {
+  const WaveDivider({super.key, this.color = const Color(0xFF4FD8FF)});
 
   final Color color;
 
   @override
+  State<WaveDivider> createState() => _WaveDividerState();
+}
+
+/// 帧时钟（Ticker→ChangeNotifier；notifyListeners 受保护，包一层公开口）。
+class _FrameClock extends ChangeNotifier {
+  void tick() => notifyListeners();
+}
+
+class _WaveDividerState extends State<WaveDivider> with SingleTickerProviderStateMixin {
+  late final Ticker _ticker = createTicker(_tick);
+  final _FrameClock _frame = _FrameClock();
+  double _t = 0;
+  Duration _last = Duration.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker.start();
+  }
+
+  void _tick(Duration elapsed) {
+    if (elapsed - _last < const Duration(milliseconds: 33)) return;
+    _t += (elapsed - _last).inMicroseconds / 1e6;
+    _last = elapsed;
+    _frame.tick();
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    _frame.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      painter: _WaveDividerPainter(color: widget.color, t: _t, repaint: _frame),
+    );
+  }
+}
+
+class _WaveDividerPainter extends CustomPainter {
+  _WaveDividerPainter({required this.color, required this.t, required Listenable repaint})
+      : super(repaint: repaint);
+
+  final Color color;
+  final double t;
+
+  @override
   void paint(Canvas canvas, Size size) {
-    final t = DateTime.now().millisecondsSinceEpoch / 1000.0;
     final path = Path();
     const steps = 40;
     Offset at(double u) => Offset(u * size.width,
@@ -1149,12 +1356,12 @@ class _WaveDividerPainter extends CustomPainter {
         path,
         Paint()
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1
-          ..color = color.withValues(alpha: 0.22));
+          ..strokeWidth = 1.2
+          ..color = color.withValues(alpha: 0.34));
   }
 
   @override
-  bool shouldRepaint(_WaveDividerPainter old) => false; // 随整页帧刷新即可
+  bool shouldRepaint(_WaveDividerPainter old) => old.t != t;
 }
 
 extension _FirstOr<T> on Iterable<T> {

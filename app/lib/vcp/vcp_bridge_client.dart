@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 
 /// VCP 黑海岸桥（ShorekeeperWeb）客户端 —— legacy WebView 壳所消费的同一座桥。
 ///
-/// 端点（server.js v0.3.7）：
+/// 端点（server.js v0.3.8）：
 /// GET  /api/state   → {ok, model, topic, count, busy}
 /// GET  /api/topics  → {ok, topics:[{id,name,...}], current:{id,name}}
 /// GET  /api/events  → SSE（chat-end / history / topic-activity / online / offline）
@@ -14,6 +14,7 @@ import 'package:flutter/foundation.dart';
 ///                    错误：{ok:false, error:TOKEN_EXPIRED|TOKEN_MISSING|UPSTREAM_ERROR, message}
 /// POST /api/send    {text} / POST /api/interrupt / POST /api/regenerate
 /// POST /api/edit    {messageId, newText, regen}
+/// POST /api/delete  {messageId}   （v0.3.8：assistant 删该条 / user 删该条及其后）
 /// POST /api/topics/create {name} / POST /api/topics/switch {topicId}
 ///
 /// 鉴权：桥 skweb.config.json token 非空时需 `?token=` 或 `x-sk-token` 头
@@ -157,6 +158,10 @@ class VcpBridgeClient {
           {bool regen = true}) =>
       _postJson('/api/edit', {'messageId': messageId, 'newText': newText, 'regen': regen});
 
+  /// 删除回复（桥 v0.3.8 /api/delete）：assistant 只删该条；user 删该条及其后。
+  Future<void> deleteMessage(String messageId) =>
+      _postJson('/api/delete', {'messageId': messageId});
+
   // ---- GLM 油表 ----
 
   Future<GlmUsage?> fetchUsage({bool force = false}) async {
@@ -260,13 +265,14 @@ class VcpTopics {
   final String currentId;
 }
 
-/// 桥历史消息（history.json 行形状：{id, role, name?, content, timestamp}）。
+/// 桥历史消息（history.json 行形状：{id, role, name?, content, attachments?, timestamp}）。
 class VcpMessage {
   const VcpMessage({
     required this.id,
     required this.role,
     required this.content,
     this.name,
+    this.attachments = const [],
     this.timestamp,
   });
 
@@ -275,6 +281,17 @@ class VcpMessage {
         role: j['role']?.toString() ?? '',
         content: j['content']?.toString() ?? '',
         name: j['name']?.toString(),
+        // 复测 #5：图片附件（{type, src: file://…, name, size}）
+        attachments: [
+          if (j['attachments'] is List)
+            for (final a in j['attachments'] as List)
+              if (a is Map<String, dynamic>)
+                VcpAttachment(
+                  type: a['type']?.toString() ?? '',
+                  src: a['src']?.toString() ?? '',
+                  name: a['name']?.toString() ?? '',
+                ),
+        ],
         timestamp: j['timestamp'] is num
             ? DateTime.fromMillisecondsSinceEpoch(
                 (j['timestamp'] as num).toInt())
@@ -285,9 +302,28 @@ class VcpMessage {
   final String role;
   final String content;
   final String? name;
+  final List<VcpAttachment> attachments;
   final DateTime? timestamp;
   bool get isUser => role == 'user';
   bool get isAssistant => role == 'assistant';
+}
+
+/// 消息附件（复测 #5：图片显示）。
+class VcpAttachment {
+  const VcpAttachment({
+    required this.type,
+    required this.src,
+    required this.name,
+  });
+
+  final String type;
+  final String src;
+  final String name;
+
+  bool get isImage => type.startsWith('image/') || _imgExt.hasMatch(name);
+
+  static final _imgExt =
+      RegExp(r'\.(png|jpe?g|gif|webp|bmp)$', caseSensitive: false);
 }
 
 /// GLM Coding Plan 用量油表（桥 /api/usage 投影；token 留在 PC 侧不落地手机）。

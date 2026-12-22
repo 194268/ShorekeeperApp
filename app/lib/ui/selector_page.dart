@@ -247,10 +247,12 @@ class _OrbitRibbonPainter extends CustomPainter {
               Tech.cyan.withValues(alpha: 0),
             ]).createShader(Rect.fromCircle(center: c, radius: size.width * 0.46)));
     }
+    // 复测 #1：轨道速度取整数倍（周期 9s 时相位无缝回绕，粒子不再跳变）；
+    // 整体速度对齐「永续环绕、任何时刻都能看出在转」的体感。
     const orbits = [
       (0.86, 0.36, 0.0, 1.0),
-      (0.92, 0.30, 1.2, -0.7),
-      (0.80, 0.44, -0.9, 1.4),
+      (0.92, 0.30, 1.2, -1.0),
+      (0.80, 0.44, -0.9, 2.0),
     ];
     if (!farSide) {
       // 近端层：光带下半段淡前缘（有立体穿插感而不压头像）
@@ -529,6 +531,8 @@ class _PlatformOrbState extends State<_PlatformOrb> with SingleTickerProviderSta
                                 mascot: _mascot,
                                 size: d * 0.72,
                                 circle: false,
+                                // 复测 #9：吉祥物热区 → 跳转对应平台
+                                onNavigate: widget.onTap,
                               ),
                             ],
                           ),
@@ -890,7 +894,6 @@ class _SphereFlowPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final tau = math.pi * 2;
     final paint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.2

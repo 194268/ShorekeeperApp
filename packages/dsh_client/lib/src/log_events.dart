@@ -49,6 +49,45 @@ class DshUserMessage extends DshItem {
   final String? source;
 }
 
+/// 复测 #7：非用户输入的「唤醒消息」——定时任务/后台任务/GitHub 事件等。
+///
+/// 引擎 ground truth（web 包 `message.trigger.*` locale 表 + turnTriggerDetails
+/// switch）：这些消息的 `source.kind` ∈ 触发族，web 端渲染为**默认收起的
+/// TurnTriggerNodeView 折叠卡**（标题=触发类型 + 时间，展开看原文），
+/// 绝不渲染成用户气泡。这里按同一规则投影。
+class DshTriggerNote extends DshItem {
+  const DshTriggerNote(
+    super.seq, {
+    required this.kind,
+    required this.text,
+    required this.time,
+  });
+
+  /// 触发族 source.kind（schedule / tool-jobs / agent-message / …）
+  final String kind;
+  final String text;
+  final int? time;
+
+  /// 中文标题（对齐 web locale 表）。
+  String get label => switch (kind) {
+        'schedule' => '自动化任务',
+        'tool-jobs' => '后台任务状态更新',
+        'agent-message' => '收到任务消息',
+        'team-message' => '收到团队消息',
+        'subagent-settled' => '子任务状态更新',
+        'webhook' => '收到外部事件',
+        'goal' => '继续执行目标',
+        'cordis-host-runner' => '插件状态更新',
+        _ => '自动触发',
+      };
+
+  /// 触发族 source.kind 全集。
+  static const kinds = {
+    'schedule', 'tool-jobs', 'agent-message', 'team-message',
+    'subagent-settled', 'webhook', 'goal', 'cordis-host-runner',
+  };
+}
+
 class DshAssistantMessage extends DshItem {
   const DshAssistantMessage(
     super.seq, {
@@ -167,11 +206,19 @@ DshTranscript buildTranscript(Iterable<DshLogEvent> events) {
             }
           }
         }
+        final sourceKind =
+            (d['source'] as Map<String, dynamic>?)?['kind']?.toString();
+        // 复测 #7：触发族消息 → 可折叠触发卡（非用户气泡）
+        if (sourceKind != null && DshTriggerNote.kinds.contains(sourceKind)) {
+          items.add(DshTriggerNote(e.seq,
+              kind: sourceKind, text: text.toString(), time: e.time));
+          break;
+        }
         items.add(DshUserMessage(e.seq,
             text: text.toString(),
             id: d['id']?.toString() ?? '',
             attachments: attachments,
-            source: (d['source'] as Map<String, dynamic>?)?['kind']?.toString()));
+            source: sourceKind));
       case 'assistant/message':
         final msg = d['message'] as Map<String, dynamic>?;
         final content = msg?['content'];

@@ -11,6 +11,7 @@ import 'package:speech_to_text/speech_to_text.dart' as stt;
 import '../../adapters/dsh_adapter.dart';
 import '../../dsh/dsh_store.dart';
 import '../../design/effects.dart';
+import '../../design/flow_border.dart';
 import '../../design/tech_background.dart';
 import '../../design/tech_theme.dart';
 import '../../state/app_controller.dart';
@@ -73,7 +74,8 @@ class _DshShellState extends State<DshShell> {
         appBar: _chrome(context, skin),
         endDrawer: _DshDebugDrawer(store: store),
         drawerEnableOpenDragGesture: false,
-        body: AnimatedBuilder(
+        body: TechFlowClock(
+        child: AnimatedBuilder(
           animation: store,
           builder: (context, _) {
             // store.notice → SnackBar（统一错误/成功出口）
@@ -103,6 +105,7 @@ class _DshShellState extends State<DshShell> {
               ],
             );
           },
+        ),
         ),
         drawer: _DshSidebar(store: store, onToast: _toast),
       ),
@@ -235,7 +238,7 @@ class _ConnectCardState extends State<_ConnectCard> {
               SizedBox(
                 width: 120,
                 height: 120,
-                child: MascotView(mascot: Mascot.whale, size: 120, primary: skin.primary, accent: skin.accent),
+                child: MascotMedia(mascot: Mascot.whale, size: 120, circle: false),
               ),
               const SizedBox(height: 8),
               Center(child: Text('DSH · 蓝色大肥鱼', style: glowText(skin.glow, size: 20))),
@@ -294,7 +297,7 @@ class _Welcome extends StatelessWidget {
         children: [
           SizedBox.square(
             dimension: 150,
-            child: MascotView(mascot: Mascot.whale, size: 150, primary: skin.primary, accent: skin.accent),
+            child: MascotMedia(mascot: Mascot.whale, size: 150, circle: false),
           ),
           const SizedBox(height: 14),
           Text('深海已就绪', style: glowText(skin.glow, size: 19)),
@@ -440,7 +443,9 @@ class _ChatViewState extends State<_ChatView> {
             clipBehavior: Clip.antiAlias,
             child: Stack(
               children: [
-              ListView.builder(
+              TechScrollFeedback(
+                color: skin.accent,
+                child: ListView.builder(
                 controller: _scroll,
                 padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
                 itemCount: store.transcript.visible.length + (store.live != null ? 1 : 0) + 1,
@@ -452,6 +457,7 @@ class _ChatViewState extends State<_ChatView> {
                   }
                   return const SizedBox(height: 12);
                 },
+              ),
               ),
               if (store.loadingMore)
                 const Positioned(
@@ -526,11 +532,95 @@ class _ChatViewState extends State<_ChatView> {
         return _ToolCard(t: t, accent: skin.accent);
       case DshJobNote j:
         return _JobNote(j: j, accent: skin.accent);
+      case DshTriggerNote t:
+        return _TriggerCard(t: t, accent: skin.accent);
       case DshMarker mk when mk.kind == DshMarkerKind.compaction:
         return _CompactionBar(label: mk.label, detail: mk.detail, accent: skin.accent);
       default:
         return const SizedBox.shrink();
     }
+  }
+}
+
+/// 复测 #7：定时任务等唤醒消息 —— 默认收起的触发卡（对齐 web
+/// TurnTriggerNodeView：标题=触发类型 + 时间，点击展开看提示词原文）。
+class _TriggerCard extends StatefulWidget {
+  const _TriggerCard({required this.t, required this.accent});
+
+  final DshTriggerNote t;
+  final Color accent;
+
+  @override
+  State<_TriggerCard> createState() => _TriggerCardState();
+}
+
+class _TriggerCardState extends State<_TriggerCard> {
+  bool _open = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = widget.t;
+    String hh = '';
+    if (t.time != null) {
+      final d = DateTime.fromMillisecondsSinceEpoch(t.time!);
+      hh = ' · ${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+    }
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Container(
+        margin: const EdgeInsets.only(right: 34, top: 4, bottom: 4),
+        constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.88),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          color: widget.accent.withValues(alpha: 0.08),
+          border: Border.all(color: widget.accent.withValues(alpha: 0.4), width: 0.8),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: () => setState(() => _open = !_open),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                child: Row(
+                  children: [
+                    Icon(Icons.bolt_rounded, size: 14, color: widget.accent),
+                    const SizedBox(width: 8),
+                    Text(t.label,
+                        style: TextStyle(
+                            color: widget.accent,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700)),
+                    const SizedBox(width: 6),
+                    Text(hh, style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+                    const Spacer(),
+                    AnimatedRotation(
+                      turns: _open ? 0.5 : 0,
+                      duration: const Duration(milliseconds: 180),
+                      child: Icon(Icons.expand_more_rounded,
+                          size: 16, color: Tech.inkDim),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            AnimatedCrossFade(
+              duration: const Duration(milliseconds: 200),
+              crossFadeState: _open ? CrossFadeState.showSecond : CrossFadeState.showFirst,
+              firstChild: const SizedBox(width: double.infinity),
+              secondChild: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                child: SelectableText(
+                  t.text,
+                  style: const TextStyle(color: Tech.inkDim, fontSize: 12.5, height: 1.5),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
@@ -603,9 +693,14 @@ class _UserBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isSteer = source == 'steer';
+    // 复测 #4：流动边框（用户/插话）
     return Align(
       alignment: Alignment.centerRight,
-      child: Container(
+      child: TechFlowBorder(
+        color: color,
+        radius: 16,
+        intensity: 0.9,
+        child: Container(
         margin: const EdgeInsets.only(left: 42, top: 4, bottom: 4),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.82),
@@ -632,13 +727,14 @@ class _UserBubble extends StatelessWidget {
               ),
             if (text.isNotEmpty)
               SelectableText(text, style: const TextStyle(color: Tech.ink, fontSize: 14.5, height: 1.45)),
-            for (final a in attachments)
+            for (final _ in attachments)
               Padding(
                 padding: const EdgeInsets.only(top: 4),
                 child: Icon(Icons.insert_drive_file_rounded,
                     size: 15, color: color.withValues(alpha: 0.85)),
               ),
           ],
+        ),
         ),
       ),
     );
@@ -672,9 +768,14 @@ class _AssistantBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 复测 #4：流动边框（助手）
     return Align(
       alignment: Alignment.centerLeft,
-      child: Container(
+      child: TechFlowBorder(
+        color: skin.primary,
+        radius: 16,
+        intensity: 0.55,
+        child: Container(
         margin: const EdgeInsets.only(right: 34, top: 4, bottom: 4),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.88),
@@ -696,6 +797,22 @@ class _AssistantBubble extends StatelessWidget {
               MarkdownBody(
                 data: text,
                 selectable: true,
+                // 复测 #5：Markdown 图片（网络图）真渲染
+                imageBuilder: (uri, _, __) => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 220, maxHeight: 220),
+                      child: Image.network(
+                        uri.toString(),
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, _, _) => Text('[图片加载失败：${uri.host}]',
+                            style: const TextStyle(color: Tech.inkFaint, fontSize: 11)),
+                      ),
+                    ),
+                  ),
+                ),
                 styleSheet: MarkdownStyleSheet(
                   p: const TextStyle(color: Tech.ink, fontSize: 14.5, height: 1.5),
                   h1: const TextStyle(color: Tech.ink, fontSize: 18, fontWeight: FontWeight.w700),
@@ -754,6 +871,7 @@ class _AssistantBubble extends StatelessWidget {
               ],
             ),
           ],
+        ),
         ),
       ),
     );
@@ -2144,8 +2262,7 @@ class _DshSidebarState extends State<_DshSidebar> {
                 children: [
                   SizedBox.square(
                     dimension: 40,
-                    child: MascotView(mascot: Mascot.whale, size: 40, headOnly: true,
-                        primary: skin.primary, accent: skin.accent),
+                    child: MascotMedia(mascot: Mascot.whale, size: 40, headOnly: true),
                   ),
                   const SizedBox(width: 10),
                   Expanded(

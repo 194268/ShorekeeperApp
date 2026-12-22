@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:shorekeeper_core/shorekeeper_core.dart';
 
 import '../../adapters/antigravity_adapter.dart';
 import '../../design/effects.dart';
+import '../../design/flow_border.dart';
 import '../../design/tech_background.dart';
 import '../../design/tech_theme.dart';
 import '../../state/app_controller.dart';
@@ -124,7 +124,8 @@ class _AgShellState extends State<AgShell> {
             ),
           ),
         ),
-        body: AnimatedBuilder(
+        body: TechFlowClock(
+          child: AnimatedBuilder(
           animation: ag,
           builder: (context, _) => SingleChildScrollView(
             padding: const EdgeInsets.all(24),
@@ -260,6 +261,7 @@ class _AgShellState extends State<AgShell> {
             ),
           ),
         ),
+        ),
       ),
     );
   }
@@ -287,7 +289,11 @@ class _StateCard extends StatelessWidget {
       AgPageState.unreachable => (Tech.bad, Icons.wifi_off_rounded, '网络不可达（本网络可能无法访问 Google）'),
       AgPageState.unpaired => (Tech.inkFaint, Icons.rocket_launch_outlined, '未配对实例'),
     };
-    return GlassPanel(
+    return TechFlowBorder(
+      color: color,
+      radius: 18,
+      intensity: 0.7,
+      child: GlassPanel(
       tint: color,
       padding: const EdgeInsets.all(14),
       child: Row(
@@ -308,6 +314,7 @@ class _StateCard extends StatelessWidget {
             ),
           ),
         ],
+      ),
       ),
     );
   }

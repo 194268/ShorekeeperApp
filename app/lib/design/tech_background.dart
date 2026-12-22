@@ -117,28 +117,29 @@ class _TechBackgroundState extends State<TechBackground>
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _clock,
-      builder: (context, _) {
-        final skin = _skinAt(_blend);
-        return Stack(
-          fit: StackFit.expand,
-          children: [
-            RepaintBoundary(
-              child: CustomPaint(
-                painter: _TechBackgroundPainter(
-                  t: _clock.t,
-                  skin: skin,
-                  intensity: widget.intensity,
-                ),
+    // 复测 #1/#6 根因修复：旧实现把 widget.child 整树放进随帧重建的
+    // AnimatedBuilder 里 —— 背景每帧（30fps）都重建整个页面子树，真机上
+    // 帧预算被吃光，页面内的 CustomPaint 动画（VCP 粒子/深海背景）看起来
+    // 像被冻结。现在只让背景 painter 自己随帧重建；child 完全静态。
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        AnimatedBuilder(
+          animation: _clock,
+          builder: (context, _) => RepaintBoundary(
+            child: CustomPaint(
+              painter: _TechBackgroundPainter(
+                t: _clock.t,
+                skin: _skinAt(_blend),
+                intensity: widget.intensity,
               ),
             ),
-            // 扫描线 + 暗角（静态，不随帧重绘）
-            const CustomPaint(painter: _ScanlinePainter()),
-            widget.child,
-          ],
-        );
-      },
+          ),
+        ),
+        // 扫描线 + 暗角（静态层，不随帧重绘）
+        const CustomPaint(painter: _ScanlinePainter()),
+        widget.child,
+      ],
     );
   }
 }

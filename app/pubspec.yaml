@@ -30,8 +30,6 @@ dependencies:
   share_plus: 13.3.1
   file_selector: 1.1.0
 
-  # GLM 娘（ZCode）webm 动图播放（ExoPlayer 容器 webm/VP9）
-  video_player: ^2.10.0
 
 dev_dependencies:
   flutter_test:

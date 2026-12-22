@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 
-import 'design/effects.dart';
 import 'design/tech_theme.dart';
 import 'state/app_controller.dart';
 import 'ui/selector_page.dart';

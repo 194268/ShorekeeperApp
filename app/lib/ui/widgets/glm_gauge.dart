@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../theme/ocean_tokens.dart';
@@ -32,6 +34,29 @@ class GlmGauge extends StatefulWidget {
 
 class _GlmGaugeState extends State<GlmGauge> {
   late bool _expanded = widget.initiallyExpanded;
+  Timer? _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    // 复测 #4：倒计时每 30s 走动（收起/展开两态都要活）
+    _ticker = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  GlmWindow? _byScope(String scope) {
+    for (final w in widget.usage.windows) {
+      if (w.scope == scope) return w;
+    }
+    return null;
+  }
 
   /// 「到什么时间刷新数据」：下一窗口重置时刻的本地倒计时文案。
   String _resetLabel(DateTime next) {
@@ -40,6 +65,12 @@ class _GlmGaugeState extends State<GlmGauge> {
     if (d.inHours >= 24) return '${d.inDays} 天后（${_hm(next)}）';
     if (d.inHours >= 1) return '${d.inHours} 小时 ${d.inMinutes % 60} 分后';
     return '${d.inMinutes} 分钟后';
+  }
+
+  /// 窗口重置时刻不可用（epoch 0 / 上游缺字段）→ 「—」，不误导。
+  String _windowResetLabel(GlmWindow w) {
+    if (w.nextResetTime.year <= 1971) return '—';
+    return _resetLabel(w.nextResetTime);
   }
 
   String _hm(DateTime t) =>
@@ -60,8 +91,10 @@ class _GlmGaugeState extends State<GlmGauge> {
     final accent = theme.oceanAccent;
 
     if (!_expanded) {
-      // 收起态：不占空间 —— 单行胶囊（油量 + 最近窗口% + 下次刷新）
-      final w = widget.usage.windows.isEmpty ? null : widget.usage.windows.first;
+      // 收起态：不占空间 —— 单行胶囊（复测 #4：5h 与**本周额度**都显示，
+      // 右侧为本周刷新时刻；本周额度是用户点名的收起态必显项）
+      final five = _byScope('5h');
+      final week = _byScope('week') ?? _byScope('weekly');
       return InkWell(
         borderRadius: BorderRadius.circular(12),
         onTap: () => setState(() => _expanded = true),
@@ -75,13 +108,21 @@ class _GlmGaugeState extends State<GlmGauge> {
                         : theme.textTheme.titleSmall)
                     ?.copyWith(fontWeight: FontWeight.w600)),
             const SizedBox(width: 8),
-            if (w != null)
-              Text('${w.label} ${w.percentage.toStringAsFixed(0)}%',
+            if (five != null)
+              Text('5h ${five.percentage.toStringAsFixed(0)}%',
                   style: theme.textTheme.labelSmall
                       ?.copyWith(color: accent, fontWeight: FontWeight.w600)),
+            if (week != null) ...[
+              Text('  ·  ',
+                  style: theme.textTheme.labelSmall
+                      ?.copyWith(color: theme.oceanInkSub)),
+              Text('周 ${week.percentage.toStringAsFixed(0)}%',
+                  style: theme.textTheme.labelSmall
+                      ?.copyWith(color: accent, fontWeight: FontWeight.w600)),
+            ],
             const Spacer(),
-            if (w != null)
-              Text('刷新 ${_resetLabel(w.nextResetTime)}',
+            if (week != null)
+              Text('周刷新 ${_windowResetLabel(week)}',
                   style: theme.textTheme.labelSmall
                       ?.copyWith(color: theme.oceanInkSub)),
             const SizedBox(width: 6),
@@ -133,7 +174,8 @@ class _GlmGaugeState extends State<GlmGauge> {
             percentage: w.percentage,
             compact: widget.compact,
             reset: w.nextResetTime,
-            resetLabel: _resetLabel(w.nextResetTime),
+            // 复测 #4：5h 窗口同样显示刷新时间；epoch 0（上游缺字段）→ 「—」
+            resetLabel: _windowResetLabel(w),
           ),
           SizedBox(height: widget.compact ? 4 : 6),
         ],
