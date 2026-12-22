@@ -13,6 +13,7 @@
 /// - Layer 4 Conversation V4（conversation_v4.dart，snapshot/deltas/命令）
 library;
 
+export 'src/channel_client.dart';
 export 'src/conversation_v4.dart';
 export 'src/crc32.dart';
 export 'src/ipc_codec.dart';

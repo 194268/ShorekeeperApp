@@ -35,7 +35,8 @@ class V4Const {
   /// topic 逻辑帧上限 16MB。
   static const topicMaxBytes = 16 * 1024 * 1024;
 
-  /// RPC 方法表（zt）与通知表（ds）——移动端用到的子集。
+  /// RPC 方法表（zt）与通知表（ds）——桌面**内部面**（网关→运行时），
+  /// 移动端不可见。保留作文档锚点。
   static const mConversationSubscribe = 'v4/conversation/subscribe';
   static const mConversationResync = 'v4/conversation/resync';
   static const mConversationUnsubscribe = 'v4/conversation/unsubscribe';
@@ -43,6 +44,19 @@ class V4Const {
   static const mSessionsIndexReconcile = 'v4/sessionsIndex/reconcile';
   static const mCommand = 'v4/command';
   static const nConversationFrame = 'v4/conversation/frame';
+
+  // ── 通道面方法（复测 #10：移动端真正入口，zcode-agent 通道）──
+  static const cHello = 'helloConversationV4';
+  static const cInitialize = 'initializeConversationV4';
+  static const cSubscribeSessionsIndex = 'subscribeSessionsIndexV4';
+  static const cUnsubscribeSessionsIndex = 'unsubscribeSessionsIndexV4';
+  static const cResyncSessionsIndex = 'resyncSessionsIndexV4';
+  static const cSubscribeConversation = 'subscribeConversationV4';
+  static const cUnsubscribeConversation = 'unsubscribeConversationV4';
+  static const cResyncConversation = 'resyncConversationV4';
+  static const cSendCommand = 'sendConversationCommandV4';
+  static const eConversationFrame = 'onDynamicConversationFrame';
+  static const eSessionsIndexFrame = 'onDynamicSessionsIndexFrame';
 }
 
 // ---------------- JSON-RPC 信封 ----------------
@@ -57,24 +71,49 @@ Map<String, dynamic> v4Request(String method, Map<String, dynamic> params) =>
 Map<String, dynamic> v4Notification(String method, Map<String, dynamic> params) =>
     {'method': method, 'params': params};
 
-/// clientHello（§2.1）：手机端 clientKind="mobileRemote"，protocolVersion=3。
+/// clientHello（通道面，复测 #10 重写）。
+///
+/// - **appVersion 是桌面 Conversation 协议能力版本（3.6.5）**——不是本 App
+///   版本。社区实现的教训原文：「Sending 0.x here can disable V4 capabilities
+///   such as sessions-index during server negotiation」；旧实现发 'unknown'。
+/// - clientKind='mobileApp'（社区可用实现同款）。
+/// - capabilities 对齐官方 web：workspaceHookReviewUi。
+/// - **作为裸对象传参**（桌面网关 `kI.parse(K).strict()` 直接解析 clientHello；
+///   旧实现包了一层 `{'clientHello': …}` → parse 失败）。
 Map<String, dynamic> buildClientHello({
   required String clientId,
-  String appVersion = 'unknown',
+  String appVersion = '3.6.5',
+  String clientKind = 'mobileApp',
 }) =>
     {
       'kind': 'clientHello',
       'protocolVersion': V4Const.wireVersion,
       'clientId': clientId,
-      'clientKind': 'mobileRemote',
+      'clientKind': clientKind,
       'appVersion': appVersion,
       'capabilities': {
-        'workflowRunDeltas': true,
-        'historyFirst': true,
+        'workspaceHookReviewUi': true,
       },
     };
 
-/// workspace 定位四元组（ZH/z）：workspaceKey 必填。
+/// workspace 订阅 scope（通道面）：identity?.trim() ?? path —— 桌面 bundle
+/// `yj = resolveWorkspaceKey`：`t.workspaceIdentity?.trim() || t.workspacePath`。
+/// workspaceKey 只用于 relay 控制层开桥，**永不进入 scope/topic**。
+Map<String, dynamic> v4Scope(Map<String, dynamic> workspace) {
+  final identity =
+      (workspace['workspaceIdentity']?.toString() ?? '').trim();
+  final path = workspace['workspacePath']?.toString() ?? '';
+  return {
+    if (identity.isNotEmpty) 'workspaceIdentity': identity,
+    if (path.isNotEmpty) 'workspacePath': path,
+  };
+}
+
+/// sessions-index 主题（bundle `rle`：`sessions-index/${identity?.trim()||path}`）。
+String sessionsIndexTopic(Map<String, dynamic> scope) =>
+    'sessions-index/${scope['workspaceIdentity'] ?? scope['workspacePath']}';
+
+/// workspace 定位四元组（旧版兼容；workspaceKey 必填）。
 Map<String, dynamic> v4Workspace({
   required String workspaceKey,
   String? workspacePath,
@@ -666,6 +705,46 @@ class V4SessionsIndexFrame {
     }
     return (op, null, null);
   }
+
+  /// 复测 #10：**全部** delta（旧实现只取第一条——多变更帧丢数据）。
+  List<V4SessionsIndexDelta> get deltas {
+    final p = raw['payload'] as Map<String, dynamic>?;
+    final d = p?['deltas'];
+    if (d is! List) return const [];
+    final out = <V4SessionsIndexDelta>[];
+    for (final e in d.whereType<Map<String, dynamic>>()) {
+      final op = e['op']?.toString() ?? '';
+      if (op == 'session.upserted' && e['session'] is Map<String, dynamic>) {
+        out.add(V4SessionsIndexDelta.upserted(
+            V4SessionEntry(e['session'] as Map<String, dynamic>)));
+      } else if (op == 'session.removed') {
+        out.add(V4SessionsIndexDelta.removed(e['sessionId']?.toString() ?? ''));
+      }
+    }
+    return out;
+  }
+
+  /// deltas 游标（fromSeq 应等于本地 seq，跳变 → resync）。
+  ({int fromSeq, int toSeq})? get seqRange {
+    final from = raw['fromSeq'];
+    final to = raw['toSeq'];
+    if (from is! num || to is! num) return null;
+    return (fromSeq: from.toInt(), toSeq: to.toInt());
+  }
+}
+
+/// 一条 sessions-index 增量。
+class V4SessionsIndexDelta {
+  const V4SessionsIndexDelta.upserted(this.upserted)
+      : op = 'session.upserted',
+        removedId = null;
+  const V4SessionsIndexDelta.removed(this.removedId)
+      : op = 'session.removed',
+        upserted = null;
+
+  final String op;
+  final V4SessionEntry? upserted;
+  final String? removedId;
 }
 
 extension _FirstOrNullX<T> on Iterable<T> {

@@ -6,14 +6,25 @@ import 'package:zcode_client/zcode_client.dart';
 
 void main() {
   group('clientHello（§2.1）', () {
-    test('mobileRemote + protocolVersion 3 + 能力位', () {
+    test('mobileApp + protocolVersion 3 + 桌面协议版本号（复测 #10）', () {
       final h = buildClientHello(clientId: 'sk-client-1');
       expect(h['kind'], 'clientHello');
       expect(h['protocolVersion'], 3);
-      expect(h['clientKind'], 'mobileRemote');
+      expect(h['clientKind'], 'mobileApp');
       expect(h['clientId'], 'sk-client-1');
-      expect((h['capabilities'] as Map)['workflowRunDeltas'], true);
-      expect((h['capabilities'] as Map)['historyFirst'], true);
+      // appVersion = 桌面 Conversation 协议能力版本 —— unknown/0.x 会被
+      // 能力协商禁用 sessions-index（社区实现教训）
+      expect(h['appVersion'], '3.6.5');
+      expect((h['capabilities'] as Map)['workspaceHookReviewUi'], true);
+    });
+
+    test('v4Scope：identity?.trim() ?? path；workspaceKey 不进 scope', () {
+      expect(v4Scope({'workspaceIdentity': ' ws-1 ', 'workspacePath': 'D:/x', 'workspaceKey': 'k'}),
+          {'workspaceIdentity': 'ws-1', 'workspacePath': 'D:/x'});
+      expect(v4Scope({'workspacePath': 'D:/x', 'workspaceKey': 'k'}),
+          {'workspacePath': 'D:/x'});
+      expect(sessionsIndexTopic({'workspaceIdentity': 'ws-1'}), 'sessions-index/ws-1');
+      expect(sessionsIndexTopic({'workspacePath': 'D:/x'}), 'sessions-index/D:/x');
     });
 
     test('hello 应答解析（§2.2 实际返回形状）', () {

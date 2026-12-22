@@ -67,8 +67,8 @@ void _writeVarint(BytesBuilder b, int v) {
   b.addByte(x);
 }
 
-class _Reader {
-  _Reader(this.data);
+class IpcReader {
+  IpcReader(this.data);
   final Uint8List data;
   int pos = 0;
 
@@ -140,7 +140,7 @@ void writeValue(BytesBuilder b, Object? v) {
   }
 }
 
-Object? readValue(_Reader r) {
+Object? readValue(IpcReader r) {
   final tag = r.byte();
   switch (tag) {
     case 0:
@@ -202,7 +202,7 @@ Uint8List encodeEventListen(
 
 /// 解码入站帧（工作区 → 终端）。未知类型只记录不崩溃（返回 [IpcUnknownFrame]）。
 IpcFrame decodeFrame(Uint8List data) {
-  final r = _Reader(data);
+  final r = IpcReader(data);
   final type = r.byte();
   switch (type) {
     case IpcMsg.initialize:

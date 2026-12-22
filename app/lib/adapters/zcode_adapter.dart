@@ -10,14 +10,19 @@ import 'zcode_v4_state.dart';
 
 /// ZCode 适配器 —— V2 云 relay + 桥控制流 + Conversation V4 全链路。
 ///
-/// 帧流（docs/phase0/08 §16-§20）：
+/// 帧流（docs/phase0/08 §16-§20 + 复测 #10 通道面修正）：
 /// ① relay data{zcode_type: bootstrap-request/-response、workspace-list-request/-response、
 ///    workspace-bridge-open/-ready/-error}（控制通道，明文 JSON）
 /// ② relay data{zcode_type: rpc-frame/-ack}（bridge 会话字节管道；
-///    逻辑字节 = JSON-RPC 信封 UTF-8：initializeConversationV4(clientHello) →
-///    v4/sessionsIndex/reconcile → v4/conversation/subscribe → v4/command）
-/// ③ 通知 v4/conversation/frame → wire 帧（complete/fragment）→ topic 帧 →
-///    [ZcodeV4SessionState] 应用 → 统一事件流。
+///    逻辑字节 = **通道 RPC 二进制值流**：helloConversationV4 →
+///    initializeConversationV4（裸 clientHello）→ subscribeSessionsIndexV4 →
+///    subscribeConversationV4 → sendConversationCommandV4）
+/// ③ 事件 onDynamicSessionsIndexFrame / onDynamicConversationFrame →
+///    wire 帧（complete/fragment）→ topic 帧 → 行状态 → 统一事件流。
+///
+/// 复测 #10：「远控已接但看不到会话」根因 = 桥内逻辑面发的是裸 JSON-RPC，
+/// 桌面桥期望通道 RPC（`v4/*` 方法表是桌面网关→运行时的内部面）。
+/// 已对齐三个独立参照：官方 Web 远控页提取、鸿蒙原生栈、社区 zcode_remote。
 ///
 /// JWT：z.ai OAuth（docs/phase0/09）取得后注入并加密持久化；
 /// terminal token（60s 一次性）每次连接现取现用。
@@ -49,9 +54,19 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   Map<String, dynamic>? _activeWorkspace;
   RpcFrameEncoder? _frameEncoder;
   RpcFrameAssembler? _frameAssembler;
-  final Map<int, Completer<Map<String, dynamic>>> _rpcPending = {};
+
+  /// 复测 #10：桥内逻辑面 = **通道 RPC**（ChannelClient，二进制值流）。
+  /// 旧实现发裸 JSON-RPC —— 桌面桥按值编码解析，JSON 文本被静默丢弃，
+  /// hello 起全部 15s 超时 → 会话索引永远为空（远控已接但没有会话）。
+  ChannelClient? _channel;
   final Map<String, ZcodeV4SessionState> _v4Sessions = {};
   String? _sessionsIndexSubscription;
+  Map<String, dynamic> _sessionsIndexScope = const {};
+  final List<Map<String, dynamic>> _stagedIndexFrames = [];
+  int _indexSeq = 0;
+  String? _indexLogEpoch;
+  void Function()? _indexListenCancel;
+  final Map<String, void Function()> _convListenCancels = {};
   Timer? _v4Watchdog;
   String? _clientId;
 
@@ -551,7 +566,10 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     _logLine('bridge ready（${payload['bridgeSessionId']}）');
     _frameEncoder = RpcFrameEncoder(bridgeSessionId: _bridgeSessionId);
     _frameAssembler = RpcFrameAssembler()
-      ..onComplete = (bytes, seq) => _handleLogicalMessage(bytes);
+      ..onComplete = (bytes, seq) => _channel?.handleMessage(bytes);
+    // 复测 #10：通道 RPC 客户端（先等桌面 [200] Initialize，再发调用）
+    _channel?.dispose();
+    _channel = ChannelClient(sendBody: _sendLogicalBytes, onLog: _logLine);
     _startV4();
   }
 
@@ -559,10 +577,15 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     _bridgeSessionId = null;
     _frameEncoder = null;
     _frameAssembler = null;
-    for (final c in _rpcPending.values) {
-      if (!c.isCompleted) c.completeError(StateError('bridge reset'));
+    _channel?.dispose();
+    _channel = null;
+    _indexListenCancel?.call();
+    _indexListenCancel = null;
+    _convListenCancels.clear();
+    // 桥恢复后服务端订阅态已死 —— 全部会话重订阅（社区实现同款）
+    for (final s in _v4Sessions.values) {
+      s.subscriptionId = null;
     }
-    _rpcPending.clear();
   }
 
   // ---- V4 生命周期 ----
@@ -581,57 +604,80 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     }
   }
 
-  /// 出站逻辑消息（JSON-RPC envelope）→ rpc-frame 分片 → relay data。
+  /// 出站通道体 → rpc-frame 分片 → relay data。
   int _messageSeq = 0;
 
-  void _sendLogical(Map<String, dynamic> envelope) {
+  void _sendLogicalBytes(Uint8List bytes) {
     final enc = _frameEncoder;
     if (enc == null) {
-      _logLine('sendLogical：桥未就绪（${envelope['method']}）');
+      _logLine('sendLogical：桥未就绪');
       return;
     }
-    final bytes = utf8.encode(jsonEncode(envelope));
     final frames = enc.encode(OutgoingRpcMessage(bytes, ++_messageSeq));
     for (final fr in frames) {
       _relay?.sendData(fr);
     }
-    _logLine('→ rpc ${envelope['method'] ?? envelope['id'] ?? '?'} '
-        '(${frames.length} 片)');
+    _logLine('→ rpc-frame ${bytes.length}B（${frames.length} 片）');
   }
 
-  /// V4 启动序列（§20）：hello → initialize → sessions-index 订阅。
+  /// V4 启动序列（复测 #10：通道面）。
   ///
-  /// 真机复测修复「能连 relay 但没同步会话」：旧实现 hello/subscribe 任何一步
-  /// 抛错都会随未 await 的 async 静默死亡（看门狗都不会启动）。现在每步失败
-  /// 都落到状态 detail 并安排指数退避重试；订阅 topic 对齐桌面端实现
-  /// （bundle 锚点 subscribeSessionsIndexV4：`sessions-index/<identity>`，
-  /// identity = workspaceIdentity ?? workspacePath —— 不是 workspaceKey）。
+  /// 顺序纪律（社区实现 lessons）：
+  /// ① hello → ② initialize（**裸 clientHello**，appVersion=桌面协议版本
+  /// 3.6.5 —— 传应用版本/unknown 会在能力协商中禁用 sessions-index）；
+  /// ③ **先挂帧监听**再 subscribe；④ subscribe 带 `runtimePolicy:
+  /// 'existing-only'`，超时放宽 60s（桌面可能要先预热运行时）；
+  /// ⑤ ack 前到达的帧暂存，ack 后回放。
   Future<void> _startV4() async {
+    final ch = _channel;
+    if (ch == null) return;
     try {
-      // hello（helloRequired 门禁）
-      final hello = await _rpc('helloConversationV4', const {});
-      _logLine('hello: ${hello['clientMode']} / ${hello['deliveryProfile']}');
-      // clientHello（clientId 一经确定不可更换——本进程生命周期稳定）
-      await _rpc('initializeConversationV4',
-          {'clientHello': buildClientHello(clientId: _ensureClientId())});
+      // ① hello
+      final hello = await ch
+          .call(ZChannel.zcodeAgent, V4Const.cHello, [], timeout: const Duration(seconds: 20));
+      _logLine('hello: ${hello is Map ? (hello['clientMode'] ?? hello['connectionId']) : hello}');
+      // ② initialize
+      await ch.call(ZChannel.zcodeAgent, V4Const.cInitialize,
+          [buildClientHello(clientId: _ensureClientId())],
+          timeout: const Duration(seconds: 20));
       _logLine('v4 initialized');
-      // sessions-index 订阅（topic 后缀 = workspaceIdentity ?? workspacePath）
-      final ack = await _rpc(V4Const.mSessionsIndexReconcile,
-          buildSessionsIndexSubscribe(workspace: _v4WorkspaceOf()));
-      _sessionsIndexSubscription = ack['ack']?['subscriptionId']?.toString();
-      _logLine('sessions-index ack: $_sessionsIndexSubscription');
+      // ③④ sessions-index：先监听后订阅
+      _sessionsIndexScope = v4Scope(_activeWorkspace ?? const {});
+      _indexListenCancel?.call();
+      _stagedIndexFrames.clear();
+      _indexListenCancel = ch.addEventListener(
+          ZChannel.zcodeAgent, V4Const.eSessionsIndexFrame,
+          _onSessionsIndexWireFrame,
+          arg: _sessionsIndexScope);
+      final ack = await ch.call(
+          ZChannel.zcodeAgent,
+          V4Const.cSubscribeSessionsIndex,
+          [
+            {..._sessionsIndexScope, 'runtimePolicy': 'existing-only'}
+          ],
+          timeout: const Duration(seconds: 60));
+      final subId =
+          ((ack as Map?)?['ack'] as Map?)?['subscriptionId']?.toString();
+      _sessionsIndexSubscription = subId;
+      _logLine('sessions-index ack: $subId');
+      // ⑤ 回放 ack 前到达的帧
+      final staged = List<Map<String, dynamic>>.from(_stagedIndexFrames);
+      _stagedIndexFrames.clear();
+      for (final f in staged) {
+        _acceptSessionsIndexFrame(f);
+      }
       _setStatus(_statusN.value.copyWith(
           clearDetail: true, detail: '已同步会话索引（${_sessionRows.length} 个会话）'));
-      // 快照兜底：8s 内没有任何索引帧 → 强制 resync
+      // 快照兜底：8s 内没有任何索引帧 → resync
       final rowsAtSubscribe = _sessionRows.length;
       Timer(const Duration(seconds: 8), () {
         if (_disposed || _sessionRows.isNotEmpty) return;
         if (_sessionRows.length == rowsAtSubscribe) {
-          _logLine('索引快照 8s 未达 → forceSnapshot resync');
+          _logLine('索引快照 8s 未达 → resync');
           _resyncSessions();
         }
       });
-      // 看门狗：20s 无帧 → resync（forceSnapshot）
+      // 看门狗：20s 无帧 → resync
       _v4Watchdog?.cancel();
       _v4Watchdog = Timer.periodic(const Duration(seconds: 20), (_) {
         final anyLive = _v4Sessions.values.any((s) =>
@@ -648,13 +694,54 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
       _v4Retry?.cancel();
       _v4Retry = Timer(Duration(milliseconds: _v4BackoffMs), () {
         _v4BackoffMs = (_v4BackoffMs * 2).clamp(2000, 30000);
-        if (!_disposed && _frameAssembler != null) _startV4();
+        if (!_disposed && _channel != null) _startV4();
       });
     }
   }
 
   Timer? _v4Retry;
   int _v4BackoffMs = 2000;
+
+  /// 事件帧（onDynamicSessionsIndexFrame）→ wire（complete/fragment）→ 内层帧。
+  void _onSessionsIndexWireFrame(Object? data) {
+    if (data is! Map) return;
+    final wire = Map<String, dynamic>.from(data);
+    final topic = sessionsIndexTopic(_sessionsIndexScope);
+    if (wire['topic'] != topic) return;
+    if (wire['kind'] == 'complete') {
+      final inner = wire['frame'];
+      if (inner is Map<String, dynamic>) _acceptSessionsIndexFrame(inner);
+      return;
+    }
+    if (wire['kind'] == 'fragment') {
+      final inner = _wireAssembler.ingest(wire);
+      if (inner != null) _acceptSessionsIndexFrame(inner);
+    }
+  }
+
+  /// 内层帧：订阅号过滤 + 快照/增量应用（seq 连续性，跳变 → resync）。
+  void _acceptSessionsIndexFrame(Map<String, dynamic> inner) {
+    final sub = _sessionsIndexSubscription;
+    if (sub == null || inner['subscriptionId'] != sub) {
+      if (sub == null) _stagedIndexFrames.add(inner);
+      return;
+    }
+    final frame = V4SessionsIndexFrame(inner);
+    if (frame.isSnapshot) {
+      _indexSeq = frame.seqRange?.toSeq ?? _indexSeq;
+      _indexLogEpoch = inner['logEpoch']?.toString() ?? _indexLogEpoch;
+      _onSessionsIndexFrame(frame);
+      return;
+    }
+    final range = frame.seqRange;
+    if (range != null && range.fromSeq != _indexSeq) {
+      _logLine('索引 deltas 序列断裂（from=${range.fromSeq} 本地=$_indexSeq）→ resync');
+      _resyncSessions();
+      return;
+    }
+    _indexSeq = range?.toSeq ?? _indexSeq;
+    _onSessionsIndexFrame(frame);
+  }
 
   Map<String, dynamic> _v4WorkspaceOf() {
     final w = _activeWorkspace ?? const {};
@@ -669,85 +756,52 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     final sub = _sessionsIndexSubscription;
     if (sub == null) return;
     try {
-      await _rpc(V4Const.mConversationResync, buildConversationResync(
-          topic: 'sessions-index',
-          subscriptionId: sub,
-          forceSnapshot: true));
+      await _channel?.call(
+          ZChannel.zcodeAgent,
+          V4Const.cResyncSessionsIndex,
+          [
+            {
+              ..._sessionsIndexScope,
+              'subscriptionId': sub,
+              'runtimePolicy': 'existing-only',
+              if (_indexLogEpoch != null)
+                'base': {'logEpoch': _indexLogEpoch, 'seq': _indexSeq},
+            }
+          ],
+          timeout: const Duration(seconds: 30));
     } catch (e) {
       _logLine('resync 失败：$e');
     }
   }
 
-  /// JSON-RPC 请求（15s 超时；error 响应抛 V4RpcError）。
-  Future<Map<String, dynamic>> _rpc(
-      String method, Map<String, dynamic> params) async {
-    final envelope = v4Request(method, params);
-    final id = envelope['id'] as int;
-    final c = Completer<Map<String, dynamic>>();
-    _rpcPending[id] = c;
-    _sendLogical(envelope);
-    final r = await c.future.timeout(const Duration(seconds: 15), onTimeout: () {
-      _rpcPending.remove(id);
-      throw V4RpcError('RPC 超时：$method');
-    });
-    return r;
-  }
-
-  /// 入站逻辑字节 → JSON-RPC 分发。
-  void _handleLogicalMessage(Uint8List bytes) {
-    Map<String, dynamic>? j;
-    try {
-      final decoded = jsonDecode(utf8.decode(bytes));
-      if (decoded is Map<String, dynamic>) j = decoded;
-    } catch (e) {
-      _logLine('logical 非 JSON：$e');
-      return;
-    }
-    if (j == null) return;
-    if (j.containsKey('id') && (j.containsKey('result') || j.containsKey('error'))) {
-      // 响应
-      final id = j['id'] is int ? j['id'] as int : int.tryParse('${j['id']}');
-      final c = id == null ? null : _rpcPending.remove(id);
-      if (c == null) return;
-      if (j.containsKey('error')) {
-        final err = j['error'];
-        final msg = err is Map<String, dynamic>
-            ? err['message']?.toString() ?? 'rpc error'
-            : 'rpc error';
-        if (!c.isCompleted) c.completeError(V4RpcError(msg));
-      } else {
-        final result = j['result'];
-        if (!c.isCompleted) {
-          c.complete(result is Map<String, dynamic> ? result : <String, dynamic>{});
-        }
-      }
-      return;
-    }
-    final method = j['method']?.toString() ?? '';
-    final params = j['params'];
-    if (method == V4Const.nConversationFrame && params is Map<String, dynamic>) {
-      _onConversationFrame(params);
-    } else {
-      _logLine('notification $method');
-    }
-  }
-
-  /// wire 帧（complete/fragment）→ topic 帧 → 会话状态。
+  /// wire 帧（complete/fragment）→ topic 帧 → 会话状态
+  /// （复测 #10：会话帧同样经 onDynamicConversationFrame 事件到达）。
   final TopicWireAssembler _wireAssembler = TopicWireAssembler();
 
-  void _onConversationFrame(Map<String, dynamic> wire) {
-    final inner = _wireAssembler.ingest(wire);
-    if (inner == null) return;
+  void _onConversationWireFrame(Object? data) {
+    if (data is! Map) return;
+    final wire = Map<String, dynamic>.from(data);
+    if (wire['kind'] == 'complete') {
+      final inner = wire['frame'];
+      if (inner is Map<String, dynamic>) _routeTopicFrame(inner);
+      return;
+    }
+    if (wire['kind'] == 'fragment') {
+      final inner = _wireAssembler.ingest(wire);
+      if (inner != null) _routeTopicFrame(inner);
+    }
+  }
+
+  void _routeTopicFrame(Map<String, dynamic> inner) {
     final tf = V4TopicFrame(inner);
     final topic = tf.topic;
     if (topic.startsWith('sessions-index/')) {
-      _onSessionsIndexFrame(V4SessionsIndexFrame(inner));
+      _acceptSessionsIndexFrame(inner);
       return;
     }
     if (topic.startsWith('conversation/')) {
       final sessionId = topic.substring('conversation/'.length);
-      final state = _v4Sessions[sessionId] ??
-          _makeSessionState(sessionId);
+      final state = _v4Sessions[sessionId] ?? _makeSessionState(sessionId);
       state.applyTopicFrame(tf);
       _syncSessionRow(state);
     }
@@ -882,17 +936,31 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
       _logLine('openSession($sessionId)：workspace 未就绪');
       return;
     }
+    final ch = _channel;
+    if (ch == null) return;
     final state = _makeSessionState(sessionId);
     state.pendingSubscriptionTopic = 'conversation/$sessionId';
+    // 复测 #10：会话帧监听（每会话一个，arg=scope；先监听后订阅）
+    _convListenCancels.remove(sessionId)?.call();
+    _convListenCancels[sessionId] = ch.addEventListener(
+        ZChannel.zcodeAgent, V4Const.eConversationFrame,
+        _onConversationWireFrame,
+        arg: _sessionsIndexScope);
     try {
-      final ack = await _rpc(
-          V4Const.mConversationSubscribe,
-          buildConversationSubscribe(
-              sessionId: sessionId, workspace: _v4WorkspaceOf()));
-      state.subscriptionId = ack['ack']?['subscriptionId']?.toString();
-      state.logEpoch = ack['ack']?['logEpoch']?.toString();
+      final ack = await ch.call(
+          ZChannel.zcodeAgent,
+          V4Const.cSubscribeConversation,
+          [
+            {..._sessionsIndexScope, 'sessionId': sessionId}
+          ],
+          timeout: const Duration(seconds: 60));
+      final ackMap = ack is Map ? ack : const {};
+      state.subscriptionId =
+          (ackMap['ack'] as Map?)?['subscriptionId']?.toString();
+      state.logEpoch =
+          (ackMap['ack'] as Map?)?['logEpoch']?.toString();
       _logLine('subscribe $sessionId → ${state.subscriptionId}');
-    } on V4RpcError catch (e) {
+    } catch (e) {
       _logLine('subscribe $sessionId 失败：$e');
       _eventsController.add(AgentErrorEvent(sessionId, '$e'));
     }
@@ -904,11 +972,16 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     final sub = state?.subscriptionId;
     if (sub != null) {
       try {
-        await _rpc(V4Const.mConversationUnsubscribe,
-            {'topic': 'conversation/$sessionId', 'subscriptionId': sub,
-             'connectionId': 'shorekeeper'});
+        await _channel?.call(
+            ZChannel.zcodeAgent,
+            V4Const.cUnsubscribeConversation,
+            [
+              {..._sessionsIndexScope, 'subscriptionId': sub}
+            ],
+            timeout: const Duration(seconds: 10));
       } catch (_) {}
     }
+    _convListenCancels.remove(sessionId)?.call();
   }
 
   @override
@@ -938,14 +1011,20 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   }
 
   /// 命令发送（CAS：stale 用 revisionAtDecision 回填 ≤4 次）。
+  /// 复测 #10：通道面 = `sendConversationCommandV4`（[{...scope, envelope}]）。
   Future<void> _command(String sessionId, String type,
       Map<String, dynamic> payload) async {
     final state = _v4Sessions[sessionId];
     final sender = V4CasSender(
       send: (envelope) async {
-        // v4/command 的 result = 命令 ack
-        final result = await _rpc(V4Const.mCommand, envelope);
-        return V4CommandAck(result);
+        final result = await _channel?.call(
+            ZChannel.zcodeAgent,
+            V4Const.cSendCommand,
+            [
+              {..._sessionsIndexScope, 'envelope': envelope}
+            ],
+            timeout: const Duration(seconds: 30));
+        return V4CommandAck(result is Map ? Map<String, dynamic>.from(result) : <String, dynamic>{});
       },
       currentRevision: state?.revision ?? 0,
     );
