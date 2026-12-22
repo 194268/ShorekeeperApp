@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../adapters/antigravity_adapter.dart';
+import '../../ag/agy_connector_client.dart';
 import '../../design/effects.dart';
 import '../../design/flow_border.dart';
 import '../../design/tech_background.dart';
@@ -15,8 +16,9 @@ import '../portal_button.dart';
 ///
 /// 视觉：官方欢迎页同款星空渐变（#060816 → #12245A）+ 紫蓝主色 + 粉内耳点缀；
 /// 四角星光斑背景与失重漂浮的吉祥物。
-/// 功能边界（docs/phase0/05/11）：Custom Tabs 配对/授权/工作台 + 探针状态机
-/// 三态分离；远端会话事件流受信令协议抓包阻塞 —— 界面保留接入点并明确标注。
+/// 功能边界（docs/phase0/05/11/14）：Custom Tabs 配对/授权/工作台 + 探针状态机；
+/// **App 内操作**经「连接器」通道（复测 #11）——PC 侧薄连接器封装 `agy acp`，
+/// App 直连 WebSocket（Tailscale/LAN）；协议与边界见 14 文档。
 class AgShell extends StatefulWidget {
   const AgShell({super.key, required this.controller});
 
@@ -31,9 +33,17 @@ class _AgShellState extends State<AgShell> {
   final _url = TextEditingController();
   bool _probing = false;
 
+  // 复测 #11：连接器（App 内操作）
+  final AgyConnectorClient _connector = AgyConnectorClient();
+  final _connUrl = TextEditingController();
+  final _connToken = TextEditingController();
+
   @override
   void dispose() {
     _url.dispose();
+    _connUrl.dispose();
+    _connToken.dispose();
+    _connector.dispose();
     super.dispose();
   }
 
@@ -227,6 +237,9 @@ class _AgShellState extends State<AgShell> {
                 // 复测 #11：App 内替代方案 —— 快捷操作台（不需要逐页跳浏览器）
                 _QuickOps(skin: skin, ag: ag, onToast: _toast),
                 const SizedBox(height: 14),
+                // 复测 #11：连接器（App 内操作）——
+                _ConnectorCard(connector: _connector, onToast: _toast),
+                const SizedBox(height: 14),
                 // 为何必须外部 + App 内替代边界（复测 #11 的「明确说明」）
                 GlassPanel(
                   tint: skin.primary,
@@ -392,3 +405,216 @@ class _QuickOps extends StatelessWidget {
     );
   }
 }
+
+/// 复测 #11：Antigravity 连接器卡 —— App 内操作的落地通道。
+///
+/// PC 侧连接器（外部组件，唯一硬边界）封装 `agy acp`（官方 ACP/stdio），
+/// App 经 WebSocket+token 直连（Tailscale/LAN）。协议：docs/phase0/14 §6。
+class _ConnectorCard extends StatelessWidget {
+  const _ConnectorCard({required this.connector, required this.onToast});
+
+  final AgyConnectorClient connector;
+  final void Function(String) onToast;
+
+  @override
+  Widget build(BuildContext context) {
+    const skin = PlatformSkin.ag;
+    return AnimatedBuilder(
+      animation: connector,
+      builder: (context, _) {
+        final connected = connector.connected;
+        return GlassPanel(
+          tint: skin.primary,
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.usb_rounded,
+                      size: 17, color: connected ? Tech.ok : skin.primary),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '连接器 · App 内操作（实验）',
+                      style: const TextStyle(
+                          color: Tech.ink,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  if (connector.state == ConnectorState.connecting)
+                    const SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(strokeWidth: 1.6)),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'PC 侧跑一个薄连接器（封装 agy acp），App 直连。协议与自托管'
+                '边界见 docs/phase0/14。',
+                style: const TextStyle(color: Tech.inkDim, fontSize: 11),
+              ),
+              if (connector.error != null) ...[
+                const SizedBox(height: 6),
+                Text(connector.error!,
+                    style: const TextStyle(
+                        color: Tech.bad, fontSize: 11.5)),
+              ],
+              if (!connected) ...[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _connUrlOf(context),
+                  keyboardType: TextInputType.url,
+                  style: const TextStyle(color: Tech.ink, fontSize: 12.5),
+                  decoration: const InputDecoration(
+                    prefixIcon: Icon(Icons.lan_outlined, size: 17),
+                    hintText: 'ws://<tailscale-ip>:9471/agy',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _connTokenOf(context),
+                  obscureText: true,
+                  style: const TextStyle(color: Tech.ink, fontSize: 12.5),
+                  decoration: const InputDecoration(
+                    prefixIcon: Icon(Icons.key_rounded, size: 17),
+                    hintText: '连接器启动时生成的 token',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                GlowButton(
+                  label: '连接连接器',
+                  icon: Icons.cable_rounded,
+                  color: skin.primary,
+                  expand: true,
+                  onPressed: () {
+                    final url = _connUrlOf(context).text;
+                    final token = _connTokenOf(context).text;
+                    connector.connect(url, token);
+                  },
+                ),
+              ] else ...[
+                const SizedBox(height: 10),
+                for (final a in connector.approvals)
+                  _AgyApprovalTile(
+                      approval: a,
+                      accent: skin.accent,
+                      onAnswer: (optionId) {
+                        connector.answerApproval(a.id, optionId);
+                        onToast('已应答：$optionId');
+                      }),
+                const SizedBox(height: 6),
+                for (final s in connector.sessions)
+                  ListTile(
+                    dense: true,
+                    leading: const Icon(Icons.terminal_rounded,
+                        size: 16, color: Tech.inkDim),
+                    title: Text(s.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Tech.ink, fontSize: 13)),
+                    onTap: () => connector.openSession(s.id),
+                  ),
+                if (connector.sessions.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Text('暂无会话（连接器尚未回 list）',
+                        style: TextStyle(color: Tech.inkFaint, fontSize: 11.5)),
+                  ),
+                for (final e in connector.liveTexts.entries)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Text(e.value,
+                        maxLines: 6,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Tech.inkDim, fontSize: 12, height: 1.5)),
+                  ),
+                const SizedBox(height: 6),
+                GlowButton(
+                  label: '断开',
+                  icon: Icons.link_off_rounded,
+                  color: Tech.bad,
+                  outlined: true,
+                  expand: true,
+                  onPressed: connector.disconnect,
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  // StatelessWidget 里持有 controller —— 上下文级缓存（一页一份）
+  static final Map<BuildContext, TextEditingController> _urlCaches = {};
+  static final Map<BuildContext, TextEditingController> _tokenCaches = {};
+
+  TextEditingController _connUrlOf(BuildContext context) =>
+      _urlCaches.putIfAbsent(context, TextEditingController.new);
+  TextEditingController _connTokenOf(BuildContext context) =>
+      _tokenCaches.putIfAbsent(context, TextEditingController.new);
+}
+
+class _AgyApprovalTile extends StatelessWidget {
+  const _AgyApprovalTile({
+    required this.approval,
+    required this.accent,
+    required this.onAnswer,
+  });
+
+  final AgyApproval approval;
+  final Color accent;
+  final void Function(String optionId) onAnswer;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: Tech.warn.withValues(alpha: 0.1),
+        border: Border.all(color: Tech.warn.withValues(alpha: 0.5), width: 0.8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(approval.title,
+              style: const TextStyle(color: Tech.ink, fontSize: 12.5, fontWeight: FontWeight.w700)),
+          if (approval.body.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(approval.body,
+                  style: const TextStyle(color: Tech.inkDim, fontSize: 11.5)),
+            ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final o in approval.options)
+                GestureDetector(
+                  onTap: () => onAnswer(o.id),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: accent.withValues(alpha: 0.14),
+                      border: Border.all(color: accent.withValues(alpha: 0.55), width: 0.8),
+                    ),
+                    child: Text(o.label,
+                        style: TextStyle(color: accent, fontSize: 12)),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
