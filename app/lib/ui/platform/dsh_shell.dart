@@ -236,9 +236,9 @@ class _ConnectCardState extends State<_ConnectCard> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               SizedBox(
-                width: 120,
-                height: 120,
-                child: MascotMedia(mascot: Mascot.whale, size: 120, circle: false),
+                width: 118,
+                height: 118,
+                child: MascotMedia(mascot: Mascot.whale, size: 118, circle: false),
               ),
               const SizedBox(height: 8),
               Center(child: Text('DSH · 蓝色大肥鱼', style: glowText(skin.glow, size: 20))),
@@ -295,9 +295,10 @@ class _Welcome extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          // 复测 #1：Shell 中央吉祥物统一 136（AG/ZCode 同规格）
           SizedBox.square(
-            dimension: 150,
-            child: MascotMedia(mascot: Mascot.whale, size: 150, circle: false),
+            dimension: 136,
+            child: MascotMedia(mascot: Mascot.whale, size: 136, circle: false),
           ),
           const SizedBox(height: 14),
           Text('深海已就绪', style: glowText(skin.glow, size: 19)),

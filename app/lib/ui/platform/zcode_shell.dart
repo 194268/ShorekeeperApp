@@ -625,8 +625,8 @@ class _EmptyChatState extends State<_EmptyChat> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       SizedBox.square(
-                        dimension: 140,
-                        child: MascotMedia(mascot: Mascot.catfox, size: 140),
+                        dimension: 136,
+                        child: MascotMedia(mascot: Mascot.catfox, size: 136),
                       ),
                       const SizedBox(height: 12),
                       const Text('墨狐已就位', style: TextStyle(color: Color(0xFFF2F2F3), fontSize: 18, fontWeight: FontWeight.w700)),

@@ -137,7 +137,9 @@ class _AgShellState extends State<AgShell> {
         body: TechFlowClock(
           child: AnimatedBuilder(
           animation: ag,
-          builder: (context, _) => SingleChildScrollView(
+          builder: (context, _) => TechScrollFeedback(
+            color: skin.accent,
+            child: SingleChildScrollView(
             padding: const EdgeInsets.all(24),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -272,6 +274,7 @@ class _AgShellState extends State<AgShell> {
                 ),
               ],
             ),
+          ),
           ),
         ),
         ),
