@@ -817,15 +817,13 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     if (ch == null) return;
     _phase('handshake');
     try {
-      final hello = await ch.call(ZChannel.zcodeAgent, V4Const.cHello, [],
-          timeout: const Duration(seconds: 20));
+      final hello = await ch.call(ZChannel.zcodeAgent, V4Const.cHello, [], timeout: const Duration(seconds: 20));
       if (!alive()) return;
       _connectionId = hello is Map ? hello['connectionId']?.toString() : null;
       await ch.call(
           ZChannel.zcodeAgent,
           V4Const.cInitialize,
-          [buildClientHello(clientId: _ensureClientId())],
-          timeout: const Duration(seconds: 20));
+          [buildClientHello(clientId: _ensureClientId())], timeout: const Duration(seconds: 20));
       if (!alive()) return;
       _step('handshake', ZcodeLinkState.ok, 'connectionId=$_connectionId');
     } catch (e) {
@@ -862,8 +860,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     final scope = _sessionsIndexScope;
     Future<List<dynamic>?> read(String method) async {
       try {
-        final r = await ch.call(ZChannel.zcodeTask, method, [scope],
-            timeout: const Duration(seconds: 12));
+        final r = await ch.call(ZChannel.zcodeTask, method, [scope], timeout: const Duration(seconds: 12));
         return r is List ? r : const [];
       } catch (e) {
         _logLine('$method 失败：$e');
@@ -996,8 +993,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
             V4Const.cSubscribeSessionsIndex,
             [
               {..._sessionsIndexScope, 'runtimePolicy': 'existing-only'}
-            ],
-            timeout: const Duration(seconds: 60));
+            ], timeout: const Duration(seconds: 60));
         if (ch != _channel) return;
         final ackMap = ack is Map ? ack : const {};
         final subId = (ackMap['ack'] as Map?)?['subscriptionId']?.toString();
@@ -1183,8 +1179,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
               if (_indexLogEpoch != null)
                 'base': {'logEpoch': _indexLogEpoch, 'seq': _indexSeq},
             }
-          ],
-          timeout: const Duration(seconds: 30));
+          ], timeout: const Duration(seconds: 30));
     } catch (e) {
       _logLine('resync 失败：$e');
     }
@@ -1395,8 +1390,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
           V4Const.cSubscribeConversation,
           [
             {..._sessionsIndexScope, 'sessionId': sessionId}
-          ],
-          timeout: const Duration(seconds: 60));
+          ], timeout: const Duration(seconds: 60));
       final ackMap = ack is Map ? ack : const {};
       state.subscriptionId =
           (ackMap['ack'] as Map?)?['subscriptionId']?.toString();
@@ -1433,8 +1427,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
             V4Const.cUnsubscribeConversation,
             [
               {..._sessionsIndexScope, 'subscriptionId': sub}
-            ],
-            timeout: const Duration(seconds: 10));
+            ], timeout: const Duration(seconds: 10));
       } catch (_) {}
     }
   }
@@ -1469,7 +1462,8 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   /// 复测 #10：通道面 = `sendConversationCommandV4`（[{...scope, envelope}]）。
   /// envelope 内**不带** workspace（宿主 `gn(K,E(K))` 用 scope 现算注入）；
   /// clientId 必须与 initialize 的一致（宿主 `fault.command.clientMismatch`）。
-  Future<void> _command(String? sessionId, String type,
+  /// 返回完整 ack（result 里可能带新会话 id 等，见 [createSessionWithText]）。
+  Future<V4CommandAck> _command(String? sessionId, String type,
       Map<String, dynamic> payload) async {
     final ch = _channel;
     if (ch == null) throw StateError('工作区桥未就绪');
@@ -1481,8 +1475,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
             V4Const.cSendCommand,
             [
               {..._sessionsIndexScope, 'envelope': envelope}
-            ],
-            timeout: const Duration(seconds: 30));
+            ], timeout: const Duration(seconds: 30));
         return V4CommandAck(result is Map ? Map<String, dynamic>.from(result) : <String, dynamic>{});
       },
       currentRevision: state?.revision ?? 0,
@@ -1496,6 +1489,33 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     if (!ack.ok) {
       throw V4RpcError('命令 $type 失败：${ack.status} ${ack.message ?? ''}');
     }
+    return ack;
+  }
+
+  /// 新建会话并发送第一条消息，返回**新会话 id**（§9.4 命令结果 union：
+  /// `{type:"createSession", sessionId}` —— 复测 #0：App 端新建对话后
+  /// 立即打开它，不再停在「空对话无输入框」的界面）。
+  Future<String?> createSessionWithText(String text) async {
+    final key = _activeWorkspaceKey;
+    if (key == null) throw StateError('工作区桥未就绪');
+    final ack = await _command(
+        null,
+        V4Commands.createSession,
+        V4Commands.createSessionPayload(workspaceId: key, text: text));
+    String? sid;
+    final result = ack.raw['result'];
+    if (result is Map) {
+      sid = (result['sessionId'] ?? result['result']?['sessionId'])?.toString();
+    }
+    sid ??= ack.raw['sessionId']?.toString();
+    if (sid == null || sid.isEmpty) {
+      // 服务端没回 sessionId：靠列表刷新兜底（新会话稍后会出现在任务列表）
+      unawaited(_refreshTaskList());
+      return null;
+    }
+    _logLine('createSession → $sid');
+    await openSession(sid);
+    return sid;
   }
 
   @override
@@ -1564,6 +1584,235 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   /// 当前会话 config（模型切换 UI 数据源：provider/model/thought/thoughtLevels）。
   Map<String, dynamic>? sessionConfig(String sessionId) =>
       _v4Sessions[sessionId]?.config;
+
+  // ---- 复测 #0 功能补齐（命令面 + 服务通道面） ----
+
+  /// 切换协作模式（§9.3：mode = build|edit|plan|yolo|guarded）。
+  Future<void> switchMode(String sessionId, String mode) =>
+      _command(sessionId, V4Commands.switchCollaborationMode,
+          V4Commands.switchCollaborationModePayload(mode));
+
+  /// 跟随模式（queue=排队 | guide=引导追问）。
+  Future<void> setFollowupMode(String sessionId, String mode) =>
+      _command(sessionId, V4Commands.setFollowupMode,
+          V4Commands.setFollowupModePayload(mode));
+
+  /// 压缩上下文（桌面「压缩对话」同款）。
+  Future<void> compactContext(String sessionId) =>
+      _command(sessionId, V4Commands.compact, const {});
+
+  /// 删除会话（桌面端同步消失；本端行缓存清掉）。
+  Future<void> deleteSession(String sessionId) async {
+    await _command(sessionId, V4Commands.deleteSession, const {});
+    _sessionRows.remove(sessionId);
+    final st = _v4Sessions.remove(sessionId);
+    st?.subscriptionId = null;
+    notifyListeners();
+  }
+
+  /// 发送消息并携带引用上下文（添加上下文的可落地路径：引用已有个消息文本，
+  /// §9.3 conversationQuotes：单条 ≤8000 字、总 ≤16000 字）。
+  Future<void> sendMessageWithQuotes(
+      String sessionId, String text,
+      List<({String text, String? senderName, DateTime? sentAt})> quotes) async {
+    if (_activeWorkspaceKey == null) throw StateError('工作区桥未就绪');
+    if (sessionId.isEmpty) {
+      // 新会话 + 引用：firstInput 无 conversationQuotes 字段 → 引用折进文本
+      final quoted = quotes.isEmpty
+          ? text
+          : '${quotes.map((q) => q.text).join('\n---\n')}\n---\n$text';
+      await _command(null, V4Commands.createSession,
+          V4Commands.createSessionPayload(workspaceId: _activeWorkspaceKey!, text: quoted));
+      return;
+    }
+    await _command(sessionId, V4Commands.sendText,
+        V4Commands.sendTextPayloadWithQuotes(text, quotes));
+  }
+
+  /// 服务通道 RPC（channel.service 面按方法名分发；失败返回 null 不抛）。
+  static const _svcTimeout = Duration(seconds: 12);
+
+  Future<Object?> _serviceCall(String channel, String method,
+      [List<Object?> args = const []]) async {
+    final ch = _channel;
+    if (ch == null) return null;
+    try {
+      return await ch.call(channel, method, args, timeout: _svcTimeout);
+    } catch (e) {
+      _logLine('$channel.$method 失败：$e');
+      return null;
+    }
+  }
+
+  /// 自定义超时变体（自动化/闲时操作用短超时快速失败）。
+  Future<Object?> _serviceCallT(String channel, String method,
+      List<Object?> args, Duration timeout) async {
+    final ch = _channel;
+    if (ch == null) return null;
+    try {
+      return await ch.call(channel, method, args, timeout: timeout);
+    } catch (e) {
+      _logLine('$channel.$method 失败：$e');
+      return null;
+    }
+  }
+
+  /// 额度快照（usage-stats.getEntitlementSnapshot）：remaining{count,percentage,
+  /// nextResetTime} + subscription{productName...} —— ZCode Shell 油条数据源。
+  Future<Map<String, dynamic>?> usageEntitlement() async {
+    final r = await _serviceCall(ZChannel.usageStats, 'getEntitlementSnapshot', [
+      const {}
+    ]);
+    return r is Map ? Map<String, dynamic>.from(r) : null;
+  }
+
+  /// 使用统计（usage-stats.getSnapshot{range: all|7d|30d}）：summary/heatmap/
+  /// models[]/tools[] —— 统计面板数据源。
+  Future<Map<String, dynamic>?> usageStats({String range = '7d'}) async {
+    final r = await _serviceCall(
+        ZChannel.usageStats, 'getSnapshot', [{'range': range}]);
+    return r is Map ? Map<String, dynamic>.from(r) : null;
+  }
+
+  /// 模型目录（model-selection.getView）：providers[].models[]（过滤 hidden）。
+  Future<List<({String providerId, String providerName, String modelId})>?>
+      modelCatalog() async {
+    final r = await _serviceCall(ZChannel.modelSelection, 'getView');
+    if (r is! Map) return null;
+    final providers = r['providers'];
+    if (providers is! List) return null;
+    final out = <({String providerId, String providerName, String modelId})>[];
+    for (final p in providers) {
+      if (p is! Map) continue;
+      final pid = p['providerId']?.toString() ?? '';
+      final pname = p['providerName']?.toString() ?? pid;
+      final models = p['models'];
+      if (models is! List) continue;
+      for (final m in models) {
+        if (m is! Map) continue;
+        final cfg = m['config'];
+        if (cfg is Map && cfg['visibility']?.toString() == 'hidden') continue;
+        final mid = m['modelId']?.toString() ?? '';
+        if (mid.isNotEmpty) out.add((providerId: pid, providerName: pname, modelId: mid));
+      }
+    }
+    return out;
+  }
+
+  /// 定时任务列表（automation RPC 面：方法名两种命名都试——桌面网关内部
+  /// `automation/list` 与服务通道 `automationList`；都失败 → null，UI 用
+  /// 任务列表行的 cronAutomationId 兜底展示）。
+  Future<List<Map<String, dynamic>>?> listAutomations() async {
+    for (final m in const ['automationList', 'automation/list', 'list']) {
+      final r = await _serviceCallT(ZChannel.zcodeTask, m, [
+        _sessionsIndexScope
+      ], const Duration(seconds: 8));
+      if (r is Map) {
+        final list = r['automations'] ?? r['result']?['automations'];
+        if (list is List) {
+          return [for (final a in list) if (a is Map) Map<String, dynamic>.from(a)];
+        }
+      }
+    }
+    return null;
+  }
+
+  /// 新建定时任务（automation/create：cronExpr 或 intervalUnit+interval 二选一）。
+  Future<String?> createAutomation({
+    required String prompt,
+    String? title,
+    String? cronExpr,
+    String? intervalUnit,
+    int? interval,
+    bool recurring = true,
+    int? maxRuns,
+  }) async {
+    final payload = {
+      'workspace': _sessionsIndexScope,
+      'prompt': prompt,
+      if (title != null && title.isNotEmpty) 'title': title,
+      if (cronExpr != null && cronExpr.isNotEmpty) 'cronExpr': cronExpr,
+      if (intervalUnit != null && intervalUnit.isNotEmpty) 'intervalUnit': intervalUnit,
+      if (interval != null) 'interval': interval,
+      'recurring': recurring,
+      if (maxRuns != null) 'maxRuns': maxRuns,
+    };
+    for (final m in const ['automationCreate', 'automation/create', 'create']) {
+      final r = await _serviceCallT(ZChannel.zcodeTask, m, [payload], const Duration(seconds: 10));
+      if (r is Map && (r['automation'] != null || r['ok'] == true)) {
+        final a = r['automation'];
+        return a is Map ? a['automationId']?.toString() : null;
+      }
+    }
+    return null;
+  }
+
+  /// 暂停/恢复定时任务（automation/pause{paused?}——桌面 schema 只确认了
+  /// pause；恢复走同方法换参或 update enabled，失败即报）。
+  Future<bool> pauseAutomation(String automationId, {bool pause = true}) async {
+    for (final m in const ['automationPause', 'automation/pause', 'pause']) {
+      final r = await _serviceCallT(ZChannel.zcodeTask, m, [
+        {..._sessionsIndexScope, 'automationId': automationId}
+      ], const Duration(seconds: 8));
+      if (r is Map) return true;
+    }
+    return false;
+  }
+
+  /// 删除定时任务。
+  Future<bool> deleteAutomation(String automationId) async {
+    for (final m in const ['automationDelete', 'automation/delete', 'delete']) {
+      final r = await _serviceCallT(ZChannel.zcodeTask, m, [
+        {..._sessionsIndexScope, 'automationId': automationId}
+      ], const Duration(seconds: 8));
+      if (r is Map) return true;
+    }
+    return false;
+  }
+
+  /// 闲时任务列表（off-peak-task 通道，服务方法 list；OffPeakTaskView：
+  /// offPeakTaskId/title/status/queuePosition/sessionId/createdAt）。
+  Future<List<Map<String, dynamic>>?> listOffPeakTasks() async {
+    final r = await _serviceCallT(ZChannel.offPeakTask, 'list', [
+      _sessionsIndexScope
+    ], const Duration(seconds: 8));
+    if (r is Map) {
+      final list = r['tasks'] ?? r['result']?['tasks'];
+      if (list is List) {
+        return [for (final t in list) if (t is Map) Map<String, dynamic>.from(t)];
+      }
+    }
+    return null;
+  }
+
+  /// 新建闲时任务（off-peak-task.createTask：title/prompt/permissionMode/
+  /// model/thoughtLevel —— 失败时返回错误文案（errorCategory 如 quota_3103）。
+  Future<(String?, String?)> createOffPeakTask({
+    required String title,
+    required String prompt,
+    String? permissionMode,
+    String? model,
+    String? thoughtLevel,
+  }) async {
+    final payload = {
+      'workspace': _sessionsIndexScope,
+      'title': title,
+      'prompt': prompt,
+      if (permissionMode != null) 'permissionMode': permissionMode,
+      if (model != null) 'model': model,
+      if (thoughtLevel != null) 'thoughtLevel': thoughtLevel,
+    };
+    final r = await _serviceCallT(ZChannel.offPeakTask, 'createTask', [payload], const Duration(seconds: 15));
+    if (r is Map) {
+      if (r['ok'] == true) {
+        final t = r['task'];
+        return (t is Map ? t['offPeakTaskId']?.toString() : null, null);
+      }
+      return (null, '${r['errorCategory'] ?? ''} ${r['errorCode'] ?? ''} ${r['error'] ?? ''}'
+          .trim());
+    }
+    return (null, '通道不可用');
+  }
 
   /// 队列操作（消息排队面板）。
   Future<void> sendQueuedNow(String sessionId, String queueItemId) =>

@@ -335,17 +335,18 @@ class _WorkspaceView extends StatelessWidget {
                 zc.openSession(s.sessionId);
               },
               onNew: () async {
-                // V4 无「新建」命令：从空对话直接发送即可（桌面端会自动建会话）。
+                // 复测 #0：空对话视图自带输入栏，发送即 createSession。
                 setActive(null);
-                onToast('直接在下方输入框发送即可开始新对话');
               },
               onDevices: () => _showDevices(context, controller),
               onSubagents: () => _showSubagents(context, active, zc),
               onDiagnostics: () => _showLinkDiagnostics(context, zc),
+              onTasks: () => _showAutomationSheet(context, zc, onToast),
+              onUsage: () => _showUsageSheet(context, zc),
             ),
             Expanded(
               child: active == null
-                  ? _EmptyChat(zc: zc)
+                  ? _EmptyChat(zc: zc, onToast: onToast, setActive: setActive)
                   : _V4ChatView(
                       controller: controller,
                       sessionId: active!,
@@ -373,6 +374,8 @@ class _SessionRail extends StatelessWidget {
     required this.onDevices,
     required this.onSubagents,
     required this.onDiagnostics,
+    required this.onTasks,
+    required this.onUsage,
   });
 
   final List<AgentSessionSummary> sessions;
@@ -383,6 +386,8 @@ class _SessionRail extends StatelessWidget {
   final VoidCallback onDevices;
   final VoidCallback onSubagents;
   final VoidCallback onDiagnostics;
+  final VoidCallback onTasks;
+  final VoidCallback onUsage;
 
   @override
   Widget build(BuildContext context) {
@@ -447,6 +452,8 @@ class _SessionRail extends StatelessWidget {
           ),
           _RailIcon(icon: Icons.troubleshoot_rounded, tip: '链路诊断', onTap: onDiagnostics),
           _RailIcon(icon: Icons.add_comment_outlined, tip: '新对话', onTap: onNew),
+          _RailIcon(icon: Icons.schedule_rounded, tip: '定时/闲时任务', onTap: onTasks),
+          _RailIcon(icon: Icons.bolt_rounded, tip: '额度/统计', onTap: onUsage),
           _RailIcon(icon: Icons.account_tree_outlined, tip: '子智能体', onTap: onSubagents),
           _RailIcon(icon: Icons.devices_other_rounded, tip: '设备', onTap: onDevices),
         ],
@@ -546,84 +553,150 @@ class _RailIcon extends StatelessWidget {
 // 空对话
 // ═══════════════════════════════════════════════════════════════════════════
 
-class _EmptyChat extends StatelessWidget {
-  const _EmptyChat({required this.zc});
+/// 复测 #0：新建对话必须有输入框——旧实现 `_WorkspaceView.onNew` 把 active
+/// 置 null 后渲染本视图，但输入栏只存在于 `_V4ChatView`，结果「新建对话」
+/// 等于输入框消失。现在空对话自带输入栏：发送 = createSession（§9.4 ack
+/// result 带回新 sessionId）→ 立即订阅并切进去。
+class _EmptyChat extends StatefulWidget {
+  const _EmptyChat({
+    required this.zc,
+    required this.onToast,
+    required this.setActive,
+  });
 
   final ZcodeAdapter zc;
+  final void Function(String) onToast;
+  final ValueChanged<String?> setActive;
+
+  @override
+  State<_EmptyChat> createState() => _EmptyChatState();
+}
+
+class _EmptyChatState extends State<_EmptyChat> {
+  final _input = TextEditingController();
+  bool _sending = false;
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  Future<void> _send() async {
+    final t = _input.text.trim();
+    if (t.isEmpty || _sending) return;
+    setState(() => _sending = true);
+    _input.clear();
+    try {
+      final sid = await widget.zc.createSessionWithText(t);
+      if (!mounted) return;
+      if (sid != null) {
+        widget.setActive(sid);
+      } else {
+        // 服务端没回 sessionId：列表刷新后会看到新会话，提示用户
+        widget.onToast('已发送——会话创建中，稍后从上方会话条打开');
+      }
+    } catch (e) {
+      if (mounted) {
+        widget.onToast('发送失败：$e');
+        _input.text = t;
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final zc = widget.zc;
     return AnimatedBuilder(
       animation: zc,
       builder: (context, _) {
         final phase = zc.linkPhase;
         final failed = phase == 'failed';
         final pending = phase != 'ready' && phase != 'failed' && phase != 'idle';
-        return Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox.square(
-                dimension: 140,
-                child: MascotMedia(mascot: Mascot.catfox, size: 140),
-              ),
-              const SizedBox(height: 12),
-              const Text('墨狐已就位', style: TextStyle(color: Color(0xFFF2F2F3), fontSize: 18, fontWeight: FontWeight.w700)),
-              const SizedBox(height: 6),
-              const Text('在上方选择会话，或直接发送第一条消息',
-                  style: TextStyle(color: Tech.inkDim, fontSize: 12.5)),
-              // 引导链未就绪：实时阶段（让「已连接但没会话」一眼看出卡在哪一步）
-              if (pending || failed) ...[
-                const SizedBox(height: 14),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 300),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.04),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                          color: failed
-                              ? Tech.warn.withValues(alpha: 0.45)
-                              : Colors.white.withValues(alpha: 0.1),
-                          width: 0.8),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (pending) ...[
-                          const SizedBox(
-                            width: 12,
-                            height: 12,
-                            child: CircularProgressIndicator(
-                                strokeWidth: 1.6, color: Color(0xFF38BDF8)),
-                          ),
-                          const SizedBox(width: 10),
-                        ] else ...[
-                          const Icon(Icons.error_outline_rounded,
-                              size: 16, color: Tech.warn),
-                          const SizedBox(width: 8),
-                        ],
-                        Flexible(
-                          child: Text(
-                            _linkPhaseLabel(zc),
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                                color: failed ? Tech.warn : Tech.inkDim,
-                                fontSize: 12,
-                                height: 1.35),
+        return Column(
+          children: [
+            Expanded(
+              child: Center(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox.square(
+                        dimension: 140,
+                        child: MascotMedia(mascot: Mascot.catfox, size: 140),
+                      ),
+                      const SizedBox(height: 12),
+                      const Text('墨狐已就位', style: TextStyle(color: Color(0xFFF2F2F3), fontSize: 18, fontWeight: FontWeight.w700)),
+                      const SizedBox(height: 6),
+                      const Text('发送第一条消息即开始新对话',
+                          style: TextStyle(color: Tech.inkDim, fontSize: 12.5)),
+                      // 引导链未就绪：实时阶段（让「已连接但没会话」一眼看出卡在哪一步）
+                      if (pending || failed) ...[
+                        const SizedBox(height: 14),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 300),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.04),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                  color: failed
+                                      ? Tech.warn.withValues(alpha: 0.45)
+                                      : Colors.white.withValues(alpha: 0.1),
+                                  width: 0.8),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (pending) ...[
+                                  const SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 1.6, color: Color(0xFF38BDF8)),
+                                  ),
+                                  const SizedBox(width: 10),
+                                ] else ...[
+                                  const Icon(Icons.error_outline_rounded,
+                                      size: 16, color: Tech.warn),
+                                  const SizedBox(width: 8),
+                                ],
+                                Flexible(
+                                  child: Text(
+                                    _linkPhaseLabel(zc),
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                        color: failed ? Tech.warn : Tech.inkDim,
+                                        fontSize: 12,
+                                        height: 1.35),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
+                        const SizedBox(height: 8),
+                        const Text('点右上角「链路诊断」查看协议步骤',
+                            style: TextStyle(color: Tech.inkFaint, fontSize: 11)),
                       ],
-                    ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 8),
-                const Text('点右上角「链路诊断」查看协议步骤',
-                    style: TextStyle(color: Tech.inkFaint, fontSize: 11)),
-              ],
-            ],
-          ),
+              ),
+            ),
+            _InputBarZ(
+              controller: _input,
+              onSend: _send,
+              onQueue: () {},
+              onInterrupt: () {},
+              running: false,
+              busy: _sending,
+            ),
+          ],
         );
       },
     );
@@ -649,13 +722,54 @@ class _V4ChatViewState extends State<_V4ChatView> {
   final _scroll = ScrollController();
   final _input = TextEditingController();
 
+  /// 复测 #0：额度条（usage-stats.getEntitlementSnapshot）。
+  String? _quotaLine;
+  Timer? _quotaTimer;
+
+  /// 复测 #0：添加上下文——引用一条已有消息随下一条消息发送
+  /// （§9.3 conversationQuotes）。
+  ({String text, String? senderName, DateTime? sentAt})? _quote;
+
   ZcodeAdapter get zc => widget.controller.zcode;
 
   @override
+  void initState() {
+    super.initState();
+    _loadQuota();
+    _quotaTimer = Timer.periodic(const Duration(minutes: 5), (_) => _loadQuota());
+  }
+
+  @override
   void dispose() {
+    _quotaTimer?.cancel();
     _scroll.dispose();
     _input.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadQuota() async {
+    final e = await zc.usageEntitlement();
+    if (!mounted) return;
+    setState(() {
+      final remaining = e?['remaining'];
+      if (remaining is! Map) {
+        _quotaLine = e == null ? null : '额度不可用（${e['unavailableReason'] ?? '未知'}）';
+        return;
+      }
+      final count = remaining['count'];
+      final pct = remaining['percentage'];
+      final reset = remaining['nextResetTime'];
+      var resetTxt = '';
+      if (reset is num && reset > 0) {
+        final d = DateTime.fromMillisecondsSinceEpoch(reset.toInt());
+        final diff = d.difference(DateTime.now());
+        if (!diff.isNegative) {
+          resetTxt = ' · 刷新${diff.inHours >= 24 ? '${diff.inDays}天' : '${diff.inHours}h${diff.inMinutes % 60}m'}后';
+        }
+      }
+      _quotaLine = '额度 ${count ?? '?'}'
+          '${pct is num ? ' · ${pct.toStringAsFixed(0)}%' : ''}$resetTxt';
+    });
   }
 
   void _scrollBottom() {
@@ -670,12 +784,26 @@ class _V4ChatViewState extends State<_V4ChatView> {
     final t = _input.text.trim();
     if (t.isEmpty) return;
     _input.clear();
+    final q = _quote;
+    setState(() => _quote = null);
     try {
-      await zc.sendMessage(widget.sessionId, t);
+      if (q != null) {
+        await zc.sendMessageWithQuotes(widget.sessionId, t, [q]);
+      } else {
+        await zc.sendMessage(widget.sessionId, t);
+      }
       _scrollBottom();
     } catch (e) {
       widget.onToast('发送失败：$e');
     }
+  }
+
+  void _quoteMessage(V4Row r) {
+    final text = r.inputText?.isNotEmpty == true ? r.inputText! : r.text;
+    if (text.isEmpty) return;
+    setState(() => _quote =
+        (text: text.length > 8000 ? text.substring(0, 8000) : text, senderName: null, sentAt: null));
+    widget.onToast('已引用为上下文——随下一条消息发送');
   }
 
   @override
@@ -686,11 +814,15 @@ class _V4ChatViewState extends State<_V4ChatView> {
     final interactions = state?.pendingInteractions ?? const <V4Interaction>[];
     final queue = _queueEntries(state);
     final cfg = zc.sessionConfig(widget.sessionId);
+    final mode = cfg?['mode']?.toString() ?? 'build';
     return Column(
       children: [
-        // 模型条（点击切换模型/思考等级）
+        // 模型条（点击：模型目录/思考等级/协作模式/跟随模式/压缩上下文）
         InkWell(
-          onTap: () => _showModelSheet(context, widget.sessionId, zc, cfg),
+          onTap: () => _showModelSheet(context, widget.sessionId, zc, cfg, (m) {
+            widget.onToast(m);
+            if (mounted) setState(() {});
+          }),
           child: Container(
             height: 30,
             padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -699,9 +831,13 @@ class _V4ChatViewState extends State<_V4ChatView> {
               children: [
                 const Icon(Icons.memory_rounded, size: 13, color: Tech.inkDim),
                 const SizedBox(width: 6),
-                Text(
-                  '${cfg?['model'] ?? '模型'} · 思考:${cfg?['thought'] ?? '?'}',
-                  style: const TextStyle(color: Tech.inkDim, fontSize: 11),
+                Flexible(
+                  child: Text(
+                    '${cfg?['model'] ?? '模型'} · 思考:${cfg?['thought'] ?? '?'} · $mode',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Tech.inkDim, fontSize: 11),
+                  ),
                 ),
                 const Spacer(),
                 if (state?.control?['phase'] != null)
@@ -716,6 +852,28 @@ class _V4ChatViewState extends State<_V4ChatView> {
             ),
           ),
         ),
+        // 额度条（复测 #0：显示额度）
+        if (_quotaLine != null)
+          InkWell(
+            onTap: _loadQuota,
+            child: Container(
+              height: 22,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              color: Colors.white.withValues(alpha: 0.02),
+              child: Row(
+                children: [
+                  const Icon(Icons.bolt_rounded, size: 12, color: Color(0xFF38BDF8)),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: Text(_quotaLine!,
+                        maxLines: 1, overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+                  ),
+                  const Icon(Icons.refresh_rounded, size: 12, color: Tech.inkFaint),
+                ],
+              ),
+            ),
+          ),
         Expanded(
           child: TechScrollFeedback(
             color: skin.accent,
@@ -734,6 +892,32 @@ class _V4ChatViewState extends State<_V4ChatView> {
           ),
         ),
         if (queue.isNotEmpty) _QueueStripZ(queue: queue, zc: zc, sessionId: widget.sessionId),
+        // 引用上下文条（复测 #0：添加上下文）
+        if (_quote != null)
+          Container(
+            margin: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: const Color(0xFF38BDF8).withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.4), width: 0.7),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.format_quote_rounded, size: 13, color: Color(0xFF38BDF8)),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(_quote!.text.replaceAll('\n', ' '),
+                      maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Tech.inkDim, fontSize: 11)),
+                ),
+                InkWell(
+                  onTap: () => setState(() => _quote = null),
+                  child: const Icon(Icons.close_rounded, size: 14, color: Tech.inkDim),
+                ),
+              ],
+            ),
+          ),
         _InputBarZ(
           controller: _input,
           onSend: _send,
@@ -762,9 +946,16 @@ class _V4ChatViewState extends State<_V4ChatView> {
     if (!r.visible) return const SizedBox.shrink();
     switch (r.kind) {
       case V4RowKind.userInput:
-        return _InkBubble(text: r.inputText?.isNotEmpty == true ? r.inputText! : r.text);
+        return _InkBubble(
+          text: r.inputText?.isNotEmpty == true ? r.inputText! : r.text,
+          onLongPress: () => _messageMenu(context, r),
+        );
       case V4RowKind.assistantText:
-        return _WhiteBubble(text: r.text, streaming: r.state == 'streaming');
+        return _WhiteBubble(
+          text: r.text,
+          streaming: r.state == 'streaming',
+          onLongPress: () => _messageMenu(context, r),
+        );
       case V4RowKind.reasoning:
         return _InkFold(text: r.text, accent: skin.accent, label: '思考');
       case V4RowKind.toolCall:
@@ -813,6 +1004,56 @@ class _V4ChatViewState extends State<_V4ChatView> {
         _ => '──',
       };
 
+  /// 消息长按菜单：复制 / 引用为上下文（复测 #0）/ 重命名与删除会话入口。
+  Future<void> _messageMenu(BuildContext context, V4Row r) async {
+    final text = r.inputText?.isNotEmpty == true ? r.inputText! : r.text;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SafeArea(
+        child: Container(
+          margin: const EdgeInsets.all(12),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            color: const Color(0xF60D0E10),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 0.8),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: Text(
+                    text.length > 42 ? '${text.substring(0, 42)}…' : (text.isEmpty ? '（空）' : text),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Tech.inkFaint, fontSize: 11)),
+              ),
+              _menuTile(ctx, Icons.copy_rounded, '复制', () async {
+                await Clipboard.setData(ClipboardData(text: text));
+                if (ctx.mounted) Navigator.pop(ctx);
+              }),
+              _menuTile(ctx, Icons.format_quote_rounded, '引用为上下文', () {
+                Navigator.pop(ctx);
+                _quoteMessage(r);
+              }),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _menuTile(BuildContext ctx, IconData icon, String label, VoidCallback onTap) {
+    return ListTile(
+      dense: true,
+      leading: Icon(icon, size: 18, color: Colors.white70),
+      title: Text(label, style: const TextStyle(color: Tech.ink, fontSize: 13.5)),
+      onTap: onTap,
+    );
+  }
+
   Widget _interaction(BuildContext context, V4Interaction i) {
     const skin = PlatformSkin.zcode;
     return switch (i.kind) {
@@ -847,9 +1088,10 @@ class _V4ChatViewState extends State<_V4ChatView> {
 // ═══════════════════════════════════════════════════════════════════════════
 
 class _InkBubble extends StatelessWidget {
-  const _InkBubble({required this.text});
+  const _InkBubble({required this.text, this.onLongPress});
 
   final String text;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -860,6 +1102,8 @@ class _InkBubble extends StatelessWidget {
         color: const Color(0xFFF2F2F3),
         radius: 15,
         intensity: 0.7,
+        child: GestureDetector(
+        onLongPress: onLongPress,
         child: Container(
         margin: const EdgeInsets.only(left: 40, top: 4, bottom: 4),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
@@ -875,15 +1119,17 @@ class _InkBubble extends StatelessWidget {
             style: const TextStyle(color: Color(0xFF0A0A0B), fontSize: 14, height: 1.45)),
         ),
       ),
+      ),
     );
   }
 }
 
 class _WhiteBubble extends StatelessWidget {
-  const _WhiteBubble({required this.text, required this.streaming});
+  const _WhiteBubble({required this.text, required this.streaming, this.onLongPress});
 
   final String text;
   final bool streaming;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -894,6 +1140,8 @@ class _WhiteBubble extends StatelessWidget {
         color: Tech.inkDim,
         radius: 14,
         intensity: 0.5,
+        child: GestureDetector(
+        onLongPress: onLongPress,
         child: Container(
         margin: const EdgeInsets.only(right: 30, top: 3, bottom: 3),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -916,6 +1164,7 @@ class _WhiteBubble extends StatelessWidget {
                 decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFF38BDF8)),
               ),
           ],
+        ),
         ),
         ),
       ),
@@ -1326,6 +1575,7 @@ class _InputBarZ extends StatelessWidget {
     required this.onQueue,
     required this.onInterrupt,
     required this.running,
+    this.busy = false,
   });
 
   final TextEditingController controller;
@@ -1333,6 +1583,9 @@ class _InputBarZ extends StatelessWidget {
   final VoidCallback onQueue;
   final VoidCallback onInterrupt;
   final bool running;
+
+  /// 发送在途（防重复提交）。
+  final bool busy;
 
   @override
   Widget build(BuildContext context) {
@@ -1408,13 +1661,24 @@ class _InputBarZ extends StatelessWidget {
                   )
                 : BouncyPress(
                     scale: 0.9,
-                    onTap: onSend,
+                    onTap: busy ? null : onSend,
                     child: Container(
                       width: 44,
                       height: 44,
                       alignment: Alignment.center,
-                      decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFFF2F2F3)),
-                      child: const Icon(Icons.arrow_upward_rounded, color: Color(0xFF0A0A0B), size: 22),
+                      decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: busy
+                              ? const Color(0xFFF2F2F3).withValues(alpha: 0.4)
+                              : const Color(0xFFF2F2F3)),
+                      child: busy
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, color: Color(0xFF0A0A0B)))
+                          : const Icon(Icons.arrow_upward_rounded,
+                              color: Color(0xFF0A0A0B), size: 22),
                     ),
                   ),
           ],
@@ -1425,52 +1689,144 @@ class _InputBarZ extends StatelessWidget {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 模型/思考等级 sheet（switchModelConfig 三字段必填，docs/phase0/08 §11/§20）
+// 模型/思考等级/协作模式 sheet（复测 #0）
+// - 模型目录：model-selection.getView（providers[].models[]，hidden 过滤）；
+//   目录不可用时退回手输（switchModelConfig 三字段必填，docs/phase0/08 §11/§20）
+// - 协作模式：switchCollaborationMode{mode: build|edit|plan|yolo|guarded}
+// - 跟随模式：setFollowupMode{mode: queue|guide}
+// - 压缩上下文：compact{}
 // ═══════════════════════════════════════════════════════════════════════════
+
+const _collabModes = ['build', 'edit', 'plan', 'yolo', 'guarded'];
+const _modeLabels = {
+  'build': '构建', 'edit': '编辑', 'plan': '规划', 'yolo': 'YOLO', 'guarded': '守护',
+};
 
 Future<void> _showModelSheet(
   BuildContext context,
   String sessionId,
   ZcodeAdapter zc,
   Map<String, dynamic>? cfg,
+  void Function(String msg) onToast,
 ) async {
   final thoughtLevels = (cfg?['thoughtLevels'] as List?)?.map((e) => e.toString()).toList()
       ?? ['off', 'low', 'high'];
   String model = cfg?['model']?.toString() ?? '';
-  String thought = cfg?['thought']?.toString() ?? thoughtLevels.first;
   String provider = cfg?['provider']?.toString() ?? '';
+  String thought = cfg?['thought']?.toString() ?? thoughtLevels.first;
+  final mode = cfg?['mode']?.toString() ?? 'build';
+  final catalog = await zc.modelCatalog(); // 打开 sheet 前先拉目录
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setState) => AlertDialog(
-        title: const Text('模型 / 思考等级'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: TextEditingController(text: model),
-              decoration: const InputDecoration(labelText: 'model（如 glm-5.3）'),
-              onChanged: (v) => model = v.trim(),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: TextEditingController(text: provider),
-              decoration: const InputDecoration(labelText: 'provider（可选）'),
-              onChanged: (v) => provider = v.trim(),
-            ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 6,
-              children: [
-                for (final t in thoughtLevels)
-                  ChoiceChip(
-                    label: Text(t),
-                    selected: thought == t,
-                    onSelected: (_) => setState(() => thought = t),
+        title: const Text('模型 / 模式'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (catalog != null && catalog.isNotEmpty) ...[
+                const Text('模型目录', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 6),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 200),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      children: [
+                        for (final m in catalog)
+                          ListTile(
+                            dense: true,
+                            visualDensity: VisualDensity.compact,
+                            title: Text(m.modelId,
+                                style: const TextStyle(fontSize: 12.5)),
+                            subtitle: Text(m.providerName,
+                                style: const TextStyle(fontSize: 10.5)),
+                            selected: m.modelId == model,
+                            onTap: () {
+                              setState(() {
+                                model = m.modelId;
+                                provider = m.providerId;
+                              });
+                            },
+                            trailing: m.modelId == model
+                                ? const Icon(Icons.check_rounded, size: 16)
+                                : null,
+                          ),
+                      ],
+                    ),
                   ),
+                ),
+                const Divider(height: 18),
+              ] else ...[
+                TextField(
+                  controller: TextEditingController(text: model),
+                  decoration: const InputDecoration(labelText: 'model（如 glm-5.3）'),
+                  onChanged: (v) => model = v.trim(),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: TextEditingController(text: provider),
+                  decoration: const InputDecoration(labelText: 'provider（可选）'),
+                  onChanged: (v) => provider = v.trim(),
+                ),
+                const SizedBox(height: 10),
               ],
-            ),
-          ],
+              const Text('思考等级', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                children: [
+                  for (final t in thoughtLevels)
+                    ChoiceChip(
+                      label: Text(t, style: const TextStyle(fontSize: 11.5)),
+                      selected: thought == t,
+                      onSelected: (_) => setState(() => thought = t),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              const Text('协作模式', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                children: [
+                  for (final m in _collabModes)
+                    ChoiceChip(
+                      label: Text(_modeLabels[m] ?? m, style: const TextStyle(fontSize: 11.5)),
+                      selected: mode == m,
+                      onSelected: (_) async {
+                        Navigator.pop(ctx, null);
+                        try {
+                          await zc.switchMode(sessionId, m);
+                          onToast('已切换协作模式：${_modeLabels[m] ?? m}');
+                        } catch (e) {
+                          onToast('切换失败：$e');
+                        }
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  TextButton.icon(
+                    icon: const Icon(Icons.compress_rounded, size: 15),
+                    label: const Text('压缩上下文', style: TextStyle(fontSize: 12)),
+                    onPressed: () async {
+                      Navigator.pop(ctx, null);
+                      try {
+                        await zc.compactContext(sessionId);
+                        onToast('已请求压缩上下文');
+                      } catch (e) {
+                        onToast('压缩失败：$e');
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
@@ -1481,18 +1837,667 @@ Future<void> _showModelSheet(
   );
   if (ok != true || model.isEmpty) return;
   try {
-    await zc.switchModel(sessionId, model: model, thought: thought);
-    if (context.mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text('已切换：$model · $thought'), behavior: SnackBarBehavior.floating));
-    }
+    await zc.switchModel(sessionId, model: model, thought: thought,
+        provider: provider.isEmpty ? null : provider);
+    onToast('已切换：$model · $thought');
   } catch (e) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text('切换失败：$e'), behavior: SnackBarBehavior.floating));
+    onToast('切换失败：$e');
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 定时 / 闲时任务 sheet（复测 #0）
+// - 定时：automation RPC 面（automationList / automation/list 双命名尝试；
+//   失败 → 用任务列表行的 cronAutomationId 只读兜底 + 精确记录阻塞）
+// - 闲时：off-peak-task 通道（list / createTask）
+// ═══════════════════════════════════════════════════════════════════════════
+
+Future<void> _showAutomationSheet(
+  BuildContext context,
+  ZcodeAdapter zc,
+  void Function(String) onToast,
+) {
+  return showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    builder: (ctx) => _AutomationSheet(zc: zc, onToast: onToast),
+  );
+}
+
+class _AutomationSheet extends StatefulWidget {
+  const _AutomationSheet({required this.zc, required this.onToast});
+
+  final ZcodeAdapter zc;
+  final void Function(String) onToast;
+
+  @override
+  State<_AutomationSheet> createState() => _AutomationSheetState();
+}
+
+class _AutomationSheetState extends State<_AutomationSheet> {
+  List<Map<String, dynamic>>? _automations;
+  List<Map<String, dynamic>>? _offPeak;
+  String? _blockedNote;
+  bool _creating = false; // false=定时 tab，true=闲时 tab
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final autos = await widget.zc.listAutomations();
+    final off = await widget.zc.listOffPeakTasks();
+    if (!mounted) return;
+    setState(() {
+      _automations = autos;
+      _offPeak = off;
+      if (autos == null && off == null) {
+        _blockedNote = '桌面端未响应 automation / off-peak 通道（已尝试 '
+            'zcode-task.automationList·automation/list·list 与 '
+            'off-peak-task.list）——该 RPC 面可能未暴露给移动桥，'
+            '任务列表行的 cronAutomationId 仍会标注定时任务';
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Container(
+        constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.82),
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(children: [
+              const Expanded(
+                child: Text('定时 / 闲时任务',
+                    style: TextStyle(color: Tech.ink, fontSize: 16, fontWeight: FontWeight.w700)),
+              ),
+              TextButton(onPressed: _load, child: const Text('刷新', style: TextStyle(fontSize: 12.5))),
+            ]),
+            const SizedBox(height: 6),
+            Row(children: [
+              Expanded(
+                child: _segBtn('定时任务', !_creating, () => setState(() => _creating = false)),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _segBtn('闲时任务', _creating, () => setState(() => _creating = true)),
+              ),
+            ]),
+            const SizedBox(height: 10),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  if (_blockedNote != null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Text(_blockedNote!,
+                          style: const TextStyle(color: Tech.warn, fontSize: 11.5, height: 1.4)),
+                    ),
+                  if (!_creating) ...[
+                    if (_automations == null)
+                      const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: Center(child: SizedBox(width: 20, height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2))),
+                      )
+                    else if (_automations!.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: Text('暂无定时任务（下方按钮新建）',
+                            style: TextStyle(color: Tech.inkFaint, fontSize: 12.5)),
+                      )
+                    else
+                      for (final a in _automations!) _autoRow(a),
+                    const SizedBox(height: 8),
+                    _CreateAutomationCard(zc: widget.zc, onToast: widget.onToast, onDone: _load),
+                  ] else ...[
+                    if (_offPeak == null)
+                      const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: Center(child: SizedBox(width: 20, height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2))),
+                      )
+                    else if (_offPeak!.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: Text('暂无闲时任务（下方按钮新建）',
+                            style: TextStyle(color: Tech.inkFaint, fontSize: 12.5)),
+                      )
+                    else
+                      for (final t in _offPeak!) _offPeakRow(t),
+                    const SizedBox(height: 8),
+                    _CreateOffPeakCard(zc: widget.zc, onToast: widget.onToast, onDone: _load),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _segBtn(String label, bool active, VoidCallback onTap) {
+    return BouncyPress(
+      scale: 0.97,
+      onTap: onTap,
+      child: Container(
+        height: 32,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(9),
+          color: active ? Colors.white.withValues(alpha: 0.13) : Colors.white.withValues(alpha: 0.04),
+          border: Border.all(
+              color: active ? Colors.white.withValues(alpha: 0.5) : Colors.white.withValues(alpha: 0.12),
+              width: 0.8),
+        ),
+        child: Text(label,
+            style: TextStyle(
+                color: active ? Colors.white : Tech.inkDim,
+                fontSize: 12.5, fontWeight: FontWeight.w600)),
+      ),
+    );
+  }
+
+  Widget _autoRow(Map<String, dynamic> a) {
+    final title = a['title']?.toString() ?? '(未命名)';
+    final cron = a['cronExpr']?.toString() ?? '';
+    final status = a['lifecycleStatus']?.toString() ?? a['enabled']?.toString() ?? '';
+    final next = a['nextRunAt'];
+    String nextTxt = '';
+    if (next is num && next > 0) {
+      final d = DateTime.fromMillisecondsSinceEpoch(next.toInt());
+      nextTxt = ' · 下次 ${d.month}/${d.day} ${d.hour}:${d.minute.toString().padLeft(2, '0')}';
     }
+    final id = a['automationId']?.toString() ?? '';
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.1), width: 0.7),
+      ),
+      child: Row(
+        children: [
+          Icon(status == 'paused' ? Icons.pause_circle_outline_rounded : Icons.schedule_rounded,
+              size: 15, color: status == 'paused' ? Tech.warn : const Color(0xFF38BDF8)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Tech.ink, fontSize: 12.5, fontWeight: FontWeight.w600)),
+              Text('$cron$nextTxt · $status', maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+            ]),
+          ),
+          if (id.isNotEmpty) ...[
+            Tooltip(
+              message: '暂停/恢复',
+              child: InkWell(
+                onTap: () async {
+                  final ok = await widget.zc.pauseAutomation(id, pause: status != 'paused');
+                  widget.onToast(ok ? '已切换暂停状态' : '桌面端未响应暂停操作');
+                  _load();
+                },
+                child: Icon(status == 'paused' ? Icons.play_arrow_rounded : Icons.pause_rounded,
+                    size: 16, color: Tech.inkDim),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Tooltip(
+              message: '删除',
+              child: InkWell(
+                onTap: () async {
+                  final ok = await widget.zc.deleteAutomation(id);
+                  widget.onToast(ok ? '已删除定时任务' : '桌面端未响应删除操作');
+                  _load();
+                },
+                child: const Icon(Icons.delete_outline_rounded, size: 16, color: Tech.inkDim),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _offPeakRow(Map<String, dynamic> t) {
+    final title = t['title']?.toString() ?? '(未命名)';
+    final status = t['status']?.toString() ?? '';
+    final pos = t['queuePosition'];
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.1), width: 0.7),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.nightlight_round, size: 15, color: Color(0xFF8B7CFF)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Tech.ink, fontSize: 12.5, fontWeight: FontWeight.w600)),
+              Text(pos is num ? '$status · 队列位 $pos' : status,
+                  style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+            ]),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 新建定时任务卡（cron 预设 + 自定义）。
+class _CreateAutomationCard extends StatefulWidget {
+  const _CreateAutomationCard({required this.zc, required this.onToast, required this.onDone});
+
+  final ZcodeAdapter zc;
+  final void Function(String) onToast;
+  final VoidCallback onDone;
+
+  @override
+  State<_CreateAutomationCard> createState() => _CreateAutomationCardState();
+}
+
+class _CreateAutomationCardState extends State<_CreateAutomationCard> {
+  final _prompt = TextEditingController();
+  final _title = TextEditingController();
+  final _cron = TextEditingController();
+  String _preset = 'hourly';
+  bool _busy = false;
+
+  static const _presets = <String, (String, String)>{
+    // key → (label, cronExpr)
+    'every30m': ('每 30 分钟', '*/30 * * * *'),
+    'hourly': ('每小时', '0 * * * *'),
+    'daily9': ('每天 9 点', '0 9 * * *'),
+    'daily21': ('每天 21 点', '0 21 * * *'),
+    'custom': ('自定义 cron', ''),
+  };
+
+  @override
+  void dispose() {
+    _prompt.dispose();
+    _title.dispose();
+    _cron.dispose();
+    super.dispose();
+  }
+
+  Future<void> _create() async {
+    final prompt = _prompt.text.trim();
+    if (prompt.isEmpty || _busy) return;
+    setState(() => _busy = true);
+    try {
+      final cron = _preset == 'custom' ? _cron.text.trim() : _presets[_preset]!.$2;
+      final id = await widget.zc.createAutomation(
+        prompt: prompt,
+        title: _title.text.trim().isEmpty ? null : _title.text.trim(),
+        cronExpr: cron,
+      );
+      widget.onToast(id != null ? '定时任务已创建' : '已提交（桌面端未回执 id，稍后刷新查看）');
+      widget.onDone();
+    } catch (e) {
+      widget.onToast('创建失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.03),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.14), width: 0.8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: _title,
+            style: const TextStyle(color: Tech.ink, fontSize: 12.5),
+            decoration: const InputDecoration(hintText: '任务名（可选）', isDense: true),
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _prompt,
+            maxLines: 2,
+            style: const TextStyle(color: Tech.ink, fontSize: 12.5),
+            decoration: const InputDecoration(hintText: '触发时要执行的提示词', isDense: true),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final e in _presets.entries)
+                ChoiceChip(
+                  label: Text(e.value.$1, style: const TextStyle(fontSize: 11)),
+                  selected: _preset == e.key,
+                  onSelected: (_) => setState(() => _preset = e.key),
+                ),
+            ],
+          ),
+          if (_preset == 'custom') ...[
+            const SizedBox(height: 6),
+            TextField(
+              controller: _cron,
+              style: const TextStyle(color: Tech.ink, fontSize: 12.5, fontFamily: 'monospace'),
+              decoration: const InputDecoration(hintText: 'cron 表达式（如 0 */2 * * *）', isDense: true),
+            ),
+          ],
+          const SizedBox(height: 8),
+          GlowButton(
+            label: _busy ? '创建中…' : '创建定时任务',
+            icon: Icons.schedule_rounded,
+            color: Colors.white,
+            outlined: true,
+            busy: _busy,
+            onPressed: _create,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 新建闲时任务卡。
+class _CreateOffPeakCard extends StatefulWidget {
+  const _CreateOffPeakCard({required this.zc, required this.onToast, required this.onDone});
+
+  final ZcodeAdapter zc;
+  final void Function(String) onToast;
+  final VoidCallback onDone;
+
+  @override
+  State<_CreateOffPeakCard> createState() => _CreateOffPeakCardState();
+}
+
+class _CreateOffPeakCardState extends State<_CreateOffPeakCard> {
+  final _title = TextEditingController();
+  final _prompt = TextEditingController();
+  String _perm = 'yolo';
+  bool _busy = false;
+
+  static const _perms = ['build', 'edit', 'plan', 'yolo', 'guarded'];
+
+  @override
+  void dispose() {
+    _title.dispose();
+    _prompt.dispose();
+    super.dispose();
+  }
+
+  Future<void> _create() async {
+    final title = _title.text.trim();
+    final prompt = _prompt.text.trim();
+    if (title.isEmpty || prompt.isEmpty || _busy) return;
+    setState(() => _busy = true);
+    try {
+      final (id, err) = await widget.zc.createOffPeakTask(
+          title: title, prompt: prompt, permissionMode: _perm);
+      if (id != null) {
+        widget.onToast('闲时任务已排队');
+      } else {
+        widget.onToast('创建失败：${err ?? '桌面端未响应'}');
+      }
+      widget.onDone();
+    } catch (e) {
+      widget.onToast('创建失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.03),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.14), width: 0.8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: _title,
+            style: const TextStyle(color: Tech.ink, fontSize: 12.5),
+            decoration: const InputDecoration(hintText: '任务名', isDense: true),
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _prompt,
+            maxLines: 2,
+            style: const TextStyle(color: Tech.ink, fontSize: 12.5),
+            decoration: const InputDecoration(hintText: '闲时执行的提示词', isDense: true),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            children: [
+              for (final p in _perms)
+                ChoiceChip(
+                  label: Text(_modeLabels[p] ?? p, style: const TextStyle(fontSize: 11)),
+                  selected: _perm == p,
+                  onSelected: (_) => setState(() => _perm = p),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          GlowButton(
+            label: _busy ? '创建中…' : '创建闲时任务',
+            icon: Icons.nightlight_round,
+            color: Colors.white,
+            outlined: true,
+            busy: _busy,
+            onPressed: _create,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 额度 / 使用统计 sheet（复测 #0：usage-stats.getSnapshot{range}）
+// ═══════════════════════════════════════════════════════════════════════════
+
+Future<void> _showUsageSheet(BuildContext context, ZcodeAdapter zc) {
+  return showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    builder: (ctx) => _UsageSheet(zc: zc),
+  );
+}
+
+class _UsageSheet extends StatefulWidget {
+  const _UsageSheet({required this.zc});
+
+  final ZcodeAdapter zc;
+
+  @override
+  State<_UsageSheet> createState() => _UsageSheetState();
+}
+
+class _UsageSheetState extends State<_UsageSheet> {
+  String _range = '7d';
+  Map<String, dynamic>? _stats;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    final r = await widget.zc.usageStats(range: _range);
+    if (!mounted) return;
+    setState(() {
+      _stats = r;
+      _loading = false;
+    });
+  }
+
+  static String _fmtTokens(num n) {
+    if (n >= 1e9) return '${(n / 1e9).toStringAsFixed(2)}B';
+    if (n >= 1e6) return '${(n / 1e6).toStringAsFixed(2)}M';
+    if (n >= 1e3) return '${(n / 1e3).toStringAsFixed(1)}k';
+    return '$n';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final summary = _stats?['summary'];
+    final models = _stats?['models'];
+    return SafeArea(
+      child: Container(
+        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.8),
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(children: [
+              const Expanded(
+                child: Text('使用统计',
+                    style: TextStyle(color: Tech.ink, fontSize: 16, fontWeight: FontWeight.w700)),
+              ),
+              for (final r in const ['7d', '30d', 'all'])
+                TextButton(
+                  onPressed: () {
+                    _range = r;
+                    _load();
+                  },
+                  child: Text(r == 'all' ? '全部' : r,
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: _range == r ? Colors.white : Tech.inkDim)),
+                ),
+            ]),
+            const SizedBox(height: 6),
+            Flexible(
+              child: _loading
+                  ? const Center(child: SizedBox(width: 22, height: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2)))
+                  : ListView(
+                      shrinkWrap: true,
+                      children: [
+                        if (_stats == null)
+                          const Padding(
+                            padding: EdgeInsets.all(12),
+                            child: Text('usage-stats 通道不可用（getSnapshot 未响应）——'
+                                '需要连接到桌面端后重试',
+                                style: TextStyle(color: Tech.warn, fontSize: 12, height: 1.4)),
+                          )
+                        else if (summary is! Map)
+                          const Padding(
+                            padding: EdgeInsets.all(12),
+                            child: Text('统计为空（该时间范围内无使用记录）',
+                                style: TextStyle(color: Tech.inkFaint, fontSize: 12.5)),
+                          )
+                        else ...[
+                          GridView.count(
+                            shrinkWrap: true,
+                            physics: const NeverScrollableScrollPhysics(),
+                            crossAxisCount: 3,
+                            childAspectRatio: 2.4,
+                            mainAxisSpacing: 6,
+                            crossAxisSpacing: 6,
+                            padding: EdgeInsets.zero,
+                            children: [
+                              _statCard('总 Tokens', _fmtTokens(summary['totalTokens'] as num? ?? 0)),
+                              _statCard('输入', _fmtTokens(summary['inputTokens'] as num? ?? 0)),
+                              _statCard('输出', _fmtTokens(summary['outputTokens'] as num? ?? 0)),
+                              _statCard('会话数', '${summary['totalSessions'] ?? '?'}'),
+                              _statCard('轮次数', '${summary['totalTurns'] ?? '?'}'),
+                              _statCard('工具调用', '${summary['toolCallCount'] ?? '?'}'),
+                              _statCard('活跃天', '${summary['activeDays'] ?? '?'}'),
+                              _statCard('缓存命中', summary['cacheHitRate'] is num
+                                  ? '${((summary['cacheHitRate'] as num) * 100).toStringAsFixed(0)}%'
+                                  : '—'),
+                              _statCard('平均TTFT', summary['avgTimeToFirstTokenMs'] is num
+                                  ? '${(summary['avgTimeToFirstTokenMs'] as num).toStringAsFixed(0)}ms'
+                                  : '—'),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          if (models is List && models.isNotEmpty) ...[
+                            const Text('模型分布',
+                                style: TextStyle(color: Tech.inkFaint, fontSize: 11.5)),
+                            const SizedBox(height: 4),
+                            for (final m in models.take(6))
+                              if (m is Map)
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(vertical: 2),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(m['modelId']?.toString() ?? '(未命名)',
+                                            maxLines: 1, overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(color: Tech.inkDim, fontSize: 11.5)),
+                                      ),
+                                      Text(_fmtTokens(m['totalTokens'] as num? ?? 0),
+                                          style: const TextStyle(color: Tech.ink, fontSize: 11.5)),
+                                      if (m['share'] is num)
+                                        SizedBox(
+                                          width: 52,
+                                          child: Text(
+                                              '${((m['share'] as num) * 100).toStringAsFixed(0)}%',
+                                              textAlign: TextAlign.right,
+                                              style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                          ],
+                        ],
+                      ],
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _statCard(String label, String value) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.1), width: 0.7),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: const TextStyle(color: Tech.inkFaint, fontSize: 9.5)),
+          const SizedBox(height: 2),
+          Text(value, maxLines: 1, overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Tech.ink, fontSize: 13, fontWeight: FontWeight.w700)),
+        ],
+      ),
+    );
   }
 }
 

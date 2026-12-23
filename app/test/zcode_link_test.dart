@@ -326,10 +326,17 @@ class _Desktop {
       case 'zcode-agent.sendConversationCommandV4':
         commands.add(a0 as Map<String, dynamic>);
         final env = (a0 as Map)['envelope'] as Map<String, dynamic>;
+        // §9.4 命令结果 union：createSession 带回新 sessionId（复测 #0）
         reply(201, id, {
           'status': 'accepted',
           'commandId': env['commandId'],
           'revisionAtDecision': 1,
+          if (env['type'] == 'createSession')
+            'result': {
+              'type': 'createSession',
+              'sessionId': 'sess_created',
+              'input': {'delivery': 'startNow', 'inputId': 'in-1'},
+            },
         });
       default:
         reply(202, id, 'fault.unknown $channel.$name');
@@ -483,6 +490,43 @@ void main() {
     expect(sessions.map((s) => s.sessionId), containsAll(['sess_new', 'sess_old']));
     expect(sessions.last.title, '旧会话'); // 索引没来，任务列表标题仍在
     expect(a.debugLog().any((l) => l.contains('sessions-index 订阅失败')), isTrue);
+    await a.dispose();
+  });
+
+  test('新建对话：createSession 回接 sessionId → 自动订阅（复测 #0）', () async {
+    final d = _Desktop();
+    final a = await _login(d);
+    expect(await _until(() async => a.linkPhase == 'ready'), isTrue);
+    final sid = await a.createSessionWithText('第一句');
+    expect(sid, 'sess_created',
+        reason: '${a.debugLog().skip(a.debugLog().length - 10).join('\n')}');
+    // §9.4 result 形状正确进入 envelope（sessionId=null、无 workspace）
+    final env = d.commands.last['envelope'] as Map<String, dynamic>;
+    expect(env['type'], 'createSession');
+    expect(env['sessionId'], isNull);
+    expect(env.containsKey('workspace'), isFalse);
+    // 自动订阅：ack 到达后 subscriptionId 非空（App 端立即打开新会话的依据）
+    expect(
+        await _until(() async => a.v4StateOf('sess_created')?.subscriptionId != null),
+        isTrue);
+    await a.dispose();
+  });
+
+  test('引用上下文：sendText 携带 conversationQuotes（复测 #0 添加上下文）', () async {
+    final d = _Desktop();
+    final a = await _login(d);
+    expect(await _until(() async => a.linkPhase == 'ready'), isTrue);
+    await a.sendMessageWithQuotes('sess_new', '总结一下', [
+      (text: '之前的结论是 A', senderName: 'assistant', sentAt: DateTime(2026, 12, 24)),
+    ]);
+    final env = d.commands.last['envelope'] as Map<String, dynamic>;
+    expect(env['type'], 'sendText');
+    final payload = env['payload'] as Map<String, dynamic>;
+    expect(payload['text'], '总结一下');
+    final quotes = payload['conversationQuotes'] as List;
+    expect(quotes, hasLength(1));
+    expect((quotes.first as Map)['text'], '之前的结论是 A');
+    expect((quotes.first as Map)['senderName'], 'assistant');
     await a.dispose();
   });
 }

@@ -25,7 +25,7 @@ import 'dart:typed_data';
 
 import 'ipc_codec.dart'; // 复用值编码（writeValue/readValue/IpcReader 与桌面 serialize/deserialize 同构）
 
-/// 通道名（web client `Wb` 枚举）。
+/// 通道名（web client `Wb` 枚举 + chunk-YNR7T4V4 `kfe` 全集精选）。
 class ZChannel {
   ZChannel._();
 
@@ -34,6 +34,11 @@ class ZChannel {
   static const zcodeTask = 'zcode-task';
   static const file = 'file';
   static const windowController = 'window-controller';
+
+  // 复测 #0 功能补齐（kfe 通道全集里的名字）：
+  static const usageStats = 'usage-stats';
+  static const modelSelection = 'model-selection';
+  static const offPeakTask = 'off-peak-task';
 }
 
 /// 通道 RPC 客户端。

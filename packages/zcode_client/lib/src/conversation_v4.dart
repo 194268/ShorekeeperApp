@@ -248,6 +248,12 @@ class V4Commands {
   static const cancelBackgroundWork = 'cancelBackgroundWork';
   static const renameSession = 'renameSession';
 
+  // 复测 #0 功能补齐（§9.2 命令全集 + §9.3 payload schema，桌面 bundle 双份确认）：
+  static const switchCollaborationMode = 'switchCollaborationMode';
+  static const setFollowupMode = 'setFollowupMode';
+  static const compact = 'compact';
+  static const deleteSession = 'deleteSession';
+
   static Map<String, dynamic> createSessionPayload({
     required String workspaceId,
     String? text,
@@ -292,6 +298,34 @@ class V4Commands {
 
   static Map<String, dynamic> renameSessionPayload(String title) =>
       {'title': title};
+
+  /// switchCollaborationMode：mode ∈ build|edit|plan|yolo|guarded（§9.3）。
+  static Map<String, dynamic> switchCollaborationModePayload(String mode) =>
+      {'mode': mode};
+
+  /// setFollowupMode：mode ∈ queue|guide。
+  static Map<String, dynamic> setFollowupModePayload(String mode) =>
+      {'mode': mode};
+
+  /// sendText 携带引用上下文（conversationQuotes，xk：单条 text ≤8000、
+  /// 总 text ≤16000）。添加上下文的可落地路径（复测 #0）。
+  static List<Map<String, dynamic>> conversationQuotes(
+          List<({String text, String? senderName, DateTime? sentAt})> quotes) => [
+        for (final q in quotes)
+          {
+            'text': q.text,
+            if (q.senderName != null) 'senderName': q.senderName,
+            if (q.sentAt != null)
+              'sentAt': q.sentAt!.toUtc().toIso8601String(),
+          }
+      ];
+
+  /// sendText with quotes（引用其他消息作为上下文）。
+  static Map<String, dynamic> sendTextPayloadWithQuotes(
+          String text,
+          List<({String text, String? senderName, DateTime? sentAt})>
+              quotes) =>
+      sendTextPayload(text)..['conversationQuotes'] = conversationQuotes(quotes);
 }
 
 /// 命令 ack（§9.1 UM）：stale 非错误——带 revisionAtDecision 供 CAS 重试。
