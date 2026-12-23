@@ -137,9 +137,16 @@ class RpcFrameError implements Exception {
 }
 
 /// Layer 2 接收器：分片 → 完整消息（超时 30s 丢弃；CRC32 校验）。
-/// ack 语义（§18 schema 事实）：接收方按 bridgeSessionId 回 ack，
-/// ackMessageSeq = 已收到的最大 messageSeq（累积）；seq 跳变 → bridge-degraded
-/// {reason:"rpc-frame-gap", seq, expectedSeq, droppedCount}。
+///
+/// ACK 语义（桌面 `processAck` 源码实证，复测修正）：
+/// `ackMessageSeq=N` 是**累积确认**——「messageSeq ≤ N 的消息已全部收齐」；
+/// 桌面据此释放重传批次，ACK 了尚未完整收齐的序号会丢数据，ACK 了它还没
+/// 发完的序号直接 `futureAck` 把桥降级。所以：
+/// - 只有**整条消息组装完成**才推进 ACK；
+/// - 推进到「从首见 messageSeq 起连续完成」的最高序号（中间有洞不越过）；
+/// - 部分到达不 ACK（旧实现回「已见最大序号」是错的）。
+///
+/// seq 跳变 → [onGap]（调用方发 bridge-degraded）。
 class RpcFrameAssembler {
   RpcFrameAssembler({this.onComplete, this.onGap});
 
@@ -150,14 +157,21 @@ class RpcFrameAssembler {
   void Function(int seq, int expectedSeq)? onGap;
 
   final Map<int, _Assembly> _pending = {};
-  int _maxAckedSeq = 0;
+  final Set<int> _completed = {};
+
+  /// 累积 ACK 水位（≤ 该值的消息已全部收齐）。
+  int _ackUpto = 0;
+
+  /// 本桥首见的 messageSeq（ACK 连续区间的起点；桌面从 1 起编号线性递增）。
+  int? _baseSeq;
   int? _expectedSeq;
 
-  /// 当前应答的累积 ackMessageSeq（已收到的最大 messageSeq）。
-  int get ackMessageSeq => _maxAckedSeq;
+  /// 当前应回发的累积 ackMessageSeq（已连续收齐的最高序号）。
+  int get ackMessageSeq => _ackUpto;
 
   /// 喂入一个 rpc-frame payload（已从 relay data 帧解出 zcode_type 层）。
-  /// 返回需要回发的 ackMessageSeq（有进展时非 null，收齐或部分均可回累积值）。
+  /// 返回需要回发的 ackMessageSeq（累积水位**前进**时非 null；部分到达/
+  /// 重复帧返回 null）。
   int? ingest(Map<String, dynamic> frame) {
     final type = frame['zcode_type']?.toString();
     if (type != 'rpc-frame') return null;
@@ -172,6 +186,13 @@ class RpcFrameAssembler {
     if (messageSeq == null || messageSeq <= 0) {
       throw RpcFrameError('messageSeq 非法');
     }
+    // 累积水位起点 = 本桥**首个到达**（哪怕只是分片）的 messageSeq（桌面从 1 起）。
+    // 不能等「首个组装完成」再定起点：若 1、2 是多片而 3 是单片，先完成的 3 会把
+    // 水位推到 3，桌面据此释放 1..3 的重传 → 1、2 永久丢失。
+    final base = _baseSeq;
+    if (base == null || messageSeq < base) _baseSeq = messageSeq;
+    // 重复帧（对端未及时收到 ACK 的重传）：只重发 ACK，不再向上投递
+    if (_completed.contains(messageSeq)) return _ackUpto == 0 ? null : _ackUpto;
     final fragmentIndex = _intOf(frame['fragmentIndex']) ?? -1;
     final fragmentCount = _intOf(frame['fragmentCount']) ?? -1;
     final messageBytes = _intOf(frame['messageBytes']) ?? -1;
@@ -194,19 +215,11 @@ class RpcFrameAssembler {
       throw RpcFrameError('checksum 形状非法（需 8 位小写 hex）');
     }
 
-    var bytes = base64Decode(dataB64);
-    // 末片允许按 messageBytes 截断（分片对齐填充不越界）
-    final expectedStart = fragmentIndex *
-        (RpcFrameConst.fragmentChunkBytes);
-    final isLast = fragmentIndex == fragmentCount - 1;
-    if (isLast) {
-      final expectedLen = messageBytes - expectedStart;
-      if (bytes.length < expectedLen) {
-        throw RpcFrameError('末片长度不足：${bytes.length} < $expectedLen');
-      }
-      if (bytes.length > expectedLen) {
-        bytes = Uint8List.sublistView(bytes, 0, expectedLen);
-      }
+    final bytes = base64Decode(dataB64);
+    // 分片大小由发送方决定（官方实现对端按物理帧预算填充，不保证 512KB 对齐）：
+    // 不做任何按假定片长的截断，按 index 原样拼接后校验总长。
+    if (bytes.isEmpty || bytes.length > messageBytes) {
+      throw RpcFrameError('分片长度非法：${bytes.length} / $messageBytes');
     }
 
     final asm = _pending.putIfAbsent(
@@ -221,27 +234,36 @@ class RpcFrameAssembler {
       throw RpcFrameError('同一 messageSeq 的分片元数据不一致');
     }
     asm.parts[fragmentIndex] = bytes;
-    asm.received += bytes.length;
 
-    if (messageSeq > _maxAckedSeq) _maxAckedSeq = messageSeq;
+    if (asm.parts.length < fragmentCount) return null; // 未收齐：不 ACK
 
-    if (asm.parts.length == fragmentCount) {
-      _pending.remove(messageSeq);
-      final full = Uint8List(messageBytes);
-      var offset = 0;
-      for (var i = 0; i < fragmentCount; i++) {
-        final p = asm.parts[i]!;
-        full.setRange(offset, offset + p.length, p);
-        offset += p.length;
+    _pending.remove(messageSeq);
+    final full = Uint8List(messageBytes);
+    var offset = 0;
+    for (var i = 0; i < fragmentCount; i++) {
+      final p = asm.parts[i]!;
+      if (offset + p.length > messageBytes) {
+        throw RpcFrameError('分片总长超出 messageBytes（messageSeq=$messageSeq）');
       }
-      final actual = crc32Hex(full);
-      if (actual != asm.checksum) {
-        throw RpcFrameError('CRC32 校验失败：expect=${asm.checksum} actual=$actual');
-      }
-      onComplete?.call(full, messageSeq);
-      return _maxAckedSeq; // 累积 ack
+      full.setRange(offset, offset + p.length, p);
+      offset += p.length;
     }
-    return _maxAckedSeq; // 部分进展也回累积 ack
+    if (offset != messageBytes) {
+      throw RpcFrameError('分片总长不足：$offset / $messageBytes（messageSeq=$messageSeq）');
+    }
+    final actual = crc32Hex(full);
+    if (actual != asm.checksum) {
+      throw RpcFrameError('CRC32 校验失败：expect=${asm.checksum} actual=$actual');
+    }
+    _completed.add(messageSeq);
+    int? ack;
+    // 推进累积水位：从起点起连续完成才前进
+    while (_completed.contains(_ackUpto == 0 ? _baseSeq : _ackUpto + 1)) {
+      _ackUpto = _ackUpto == 0 ? _baseSeq! : _ackUpto + 1;
+      ack = _ackUpto;
+    }
+    onComplete?.call(full, messageSeq);
+    return ack;
   }
 
   /// 30s 组装超时清扫（调用方低频触发即可）。
@@ -266,5 +288,4 @@ class _Assembly {
   final String checksum;
   final DateTime at;
   final Map<int, Uint8List> parts = {};
-  int received = 0;
 }

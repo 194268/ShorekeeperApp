@@ -103,13 +103,21 @@ class IpcReader {
 // ---------------- 值编解码 ----------------
 
 /// 动态值（IPC 域）：null / String / Uint8List / List / Map / int。
+///
+/// 整数规则对齐桌面 `serialize`：仅 32 位整数走 Int 标签（`(e|0)===e`），其余
+/// （如毫秒时间戳）按 JSON 对象承载 —— 桌面反序列化用 32 位位运算读 varint，
+/// 超出 int32 的整数走标签 6 会被截断。负数以无符号 32 位 varint 写出。
 void writeValue(BytesBuilder b, Object? v) {
   switch (v) {
     case null:
       b.addByte(IpcType.undefined.tag);
     case int():
-      b.addByte(IpcType.int_.tag);
-      _writeVarint(b, v);
+      if (v >= -0x80000000 && v <= 0x7FFFFFFF) {
+        b.addByte(IpcType.int_.tag);
+        _writeVarint(b, v & 0xFFFFFFFF);
+        break;
+      }
+      _writeJson(b, v);
     case String():
       b.addByte(IpcType.string.tag);
       final utf8b = utf8.encode(v);
@@ -127,17 +135,18 @@ void writeValue(BytesBuilder b, Object? v) {
       }
     case Map():
       // Object 以 JSON 串承载（标签 5）—— 官方行为：复杂对象走 JSON
-      final s = utf8.encode(jsonEncode(v));
-      b.addByte(IpcType.object.tag);
-      _writeVarint(b, s.length);
-      b.add(s);
+      _writeJson(b, v);
     default:
       // 其余类型一律 JSON 串
-      final s = utf8.encode(jsonEncode(v));
-      b.addByte(IpcType.object.tag);
-      _writeVarint(b, s.length);
-      b.add(s);
+      _writeJson(b, v);
   }
+}
+
+void _writeJson(BytesBuilder b, Object? v) {
+  final s = utf8.encode(jsonEncode(v));
+  b.addByte(IpcType.object.tag);
+  _writeVarint(b, s.length);
+  b.add(s);
 }
 
 Object? readValue(IpcReader r) {
@@ -159,7 +168,9 @@ Object? readValue(IpcReader r) {
       final n = r.varint();
       return jsonDecode(utf8.decode(r.take(n)));
     case 6:
-      return r.varint();
+      // 无符号 varint → 32 位补码还原（桌面 `(b&127)<<t` 位运算语义）
+      final v = r.varint();
+      return v >= 0x80000000 ? v - 0x100000000 : v;
     default:
       throw IpcCodecError('未知值类型标签 $tag');
   }

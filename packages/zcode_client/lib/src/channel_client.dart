@@ -6,15 +6,16 @@
 /// `v4/*` 方法表只存在于桌面网关→工作区运行时的**内部面**，移动端永远
 /// 等不到它的应答。
 ///
-/// 线格式（对齐 web client `Pne`，本文件镜像社区实现的逐字段）：
+/// 线格式 = 桌面 `ChannelServer`/`ChannelClient`（main bundle chunk-2TPXA5T3）
+/// 的原始 body —— 桌面主进程把每条 MessagePort 消息原样封成一个 rpc-frame：
 /// ```
 /// 请求 = value([reqType, reqId, channel, name]) + value(arg)
 ///   reqType: 100 promise / 101 cancel / 102 event-listen / 103 dispose
 /// 响应 = value([respType, reqId, …]) + value(data)
-///   respType: 200 initialize / 201 success / 202 error / 203 errorObj / 204 event-fire
+///   respType: 200 initialize / 201 success / 202 error / 203 errorObj /
+///             204 event-fire / 205 event-listen 失败
+/// 宿主 ChannelServer 构造即发 `[200]`（单元素数组），早于任何 call。
 /// ```
-/// 注意与旧 `ipc_codec.dart` 的差别：帧头是**单个数组值**（首字节不是裸
-/// type），且 event-fire 以 listenId 路由（不带 channel/eventName）。
 ///
 /// 桥上无 13 字节 IPC 分帧 —— 每个 rpc-frame 逻辑消息 = 一个通道体。
 library;
@@ -22,7 +23,7 @@ library;
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'ipc_codec.dart'; // 复用值编码（writeValue/readValue/IpcReader 与 web `Sm/Cm` 同构）
+import 'ipc_codec.dart'; // 复用值编码（writeValue/readValue/IpcReader 与桌面 serialize/deserialize 同构）
 
 /// 通道名（web client `Wb` 枚举）。
 class ZChannel {
@@ -43,34 +44,46 @@ class ChannelClient {
   final void Function(String line)? onLog;
 
   int _lastRequestId = 0;
-  Completer<void>? _initialized;
-  final _handlers = <int, void Function(int type, Object? data)>{};
 
-  Future<void> get ready {
-    return (_initialized ??= Completer<void>()).future;
-  }
+  /// 必须在构造时就存在：宿主一连上桥就推 `[200]` Initialize，往往**早于**
+  /// 第一个 call —— 懒创建会漏接，之后每个 call 都等到 30s 超时。
+  final Completer<void> _initialized = Completer<void>();
+  final _handlers = <int, void Function(int type, Object? data)>{};
+  final _pending = <int, Completer<dynamic>>{};
+
+  /// 桥是否已收到宿主 Initialize（诊断用）。
+  bool get isReady => _initialized.isCompleted;
+
+  /// 等待中的 promise 调用数（诊断用）。
+  int get pendingCalls => _pending.length;
+
+  Future<void> get ready => _initialized.future;
 
   /// 桥字节 → 通道帧（rpc-frame 组装完成后调用）。
   void handleMessage(Uint8List body) {
     try {
       final r = IpcReader(body);
       final header = readValue(r);
-      if (header is! List || header.isEmpty) {
+      if (header is! List || header.isEmpty || header[0] is! num) {
         onLog?.call('[ipc] 帧头非数组');
         return;
       }
       final type = (header[0] as num).toInt();
       if (type == 200) {
-        // initialize（桌面桥的合法单元素帧——不是畸形，曾被误判导致列表永远为空）
+        // initialize（桌面宿主 ChannelServer 构造即发 `[200]`——合法单元素帧，
+        // 曾被误判畸形导致列表永远为空）
         onLog?.call('[ipc] initialized');
-        if (_initialized != null && !_initialized!.isCompleted) {
-          _initialized!.complete();
-        }
+        if (!_initialized.isCompleted) _initialized.complete();
         return;
       }
       if (header.length < 2 || header[1] is! num) return;
       final id = (header[1] as num).toInt();
       final data = r.eof ? null : readValue(r);
+      if (type == 205) {
+        onLog?.call('[ipc] event listen failed id=$id: $data');
+        _handlers.remove(id);
+        return;
+      }
       _handlers[id]?.call(type, data);
     } on Object catch (e) {
       onLog?.call('[ipc] 帧解码失败: $e');
@@ -86,27 +99,37 @@ class ChannelClient {
     return ready.timeout(const Duration(seconds: 30), onTimeout: () {
       throw TimeoutException('channel init timeout（桌面未发 Initialize）');
     }).then((_) {
+      if (_disposed) throw StateError('channel disposed');
       final id = ++_lastRequestId;
       final completer = Completer<dynamic>();
+      _pending[id] = completer;
       _handlers[id] = (type, data) {
         switch (type) {
           case 201:
             _handlers.remove(id);
+            _pending.remove(id);
             if (!completer.isCompleted) completer.complete(data);
           case 202:
             _handlers.remove(id);
+            _pending.remove(id);
             final message =
                 data is Map ? (data['message'] ?? data).toString() : '$data';
-            if (!completer.isCompleted) completer.completeError(ChannelRpcError(message, data));
+            if (!completer.isCompleted) {
+              completer.completeError(ChannelRpcError(message, data));
+            }
           case 203:
             _handlers.remove(id);
-            if (!completer.isCompleted) completer.completeError(ChannelRpcError('$data', data));
+            _pending.remove(id);
+            if (!completer.isCompleted) {
+              completer.completeError(ChannelRpcError('$data', data));
+            }
         }
       };
       onLog?.call('[ipc] call $channel.$method id=$id');
       _sendRequest(100, id, channel, method, args);
       return completer.future.timeout(timeout, onTimeout: () {
         _handlers.remove(id);
+        _pending.remove(id);
         throw TimeoutException('$channel.$method 超时（${timeout.inSeconds}s）');
       });
     });
@@ -126,7 +149,7 @@ class ChannelClient {
       if (type == 204) onEvent(data);
     };
     ready.then((_) {
-      if (cancelled) return;
+      if (cancelled || _disposed) return;
       sent = true;
       onLog?.call('[ipc] listen $channel.$event id=$id');
       _sendRequest(102, id, channel, event, arg);
@@ -134,7 +157,7 @@ class ChannelClient {
     return () {
       cancelled = true;
       _handlers.remove(id);
-      if (sent) _sendRequest(103, id, channel, event, null);
+      if (sent && !_disposed) _sendRequest(103, id, channel, event, null);
     };
   }
 
@@ -145,7 +168,19 @@ class ChannelClient {
     sendBody(b.toBytes());
   }
 
-  void dispose() => _handlers.clear();
+  bool _disposed = false;
+
+  /// 桥断开：立刻 fail 所有在途调用（不等超时），清空事件监听。
+  void dispose() {
+    _disposed = true;
+    _handlers.clear();
+    for (final c in _pending.values) {
+      if (!c.isCompleted) {
+        c.completeError(StateError('workspace bridge closed'));
+      }
+    }
+    _pending.clear();
+  }
 }
 
 class ChannelRpcError implements Exception {

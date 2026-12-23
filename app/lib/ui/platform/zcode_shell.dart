@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
 import 'package:zcode_client/zcode_client.dart';
 
@@ -340,6 +341,7 @@ class _WorkspaceView extends StatelessWidget {
               },
               onDevices: () => _showDevices(context, controller),
               onSubagents: () => _showSubagents(context, active, zc),
+              onDiagnostics: () => _showLinkDiagnostics(context, zc),
             ),
             Expanded(
               child: active == null
@@ -370,6 +372,7 @@ class _SessionRail extends StatelessWidget {
     required this.onNew,
     required this.onDevices,
     required this.onSubagents,
+    required this.onDiagnostics,
   });
 
   final List<AgentSessionSummary> sessions;
@@ -379,6 +382,7 @@ class _SessionRail extends StatelessWidget {
   final VoidCallback onNew;
   final VoidCallback onDevices;
   final VoidCallback onSubagents;
+  final VoidCallback onDiagnostics;
 
   @override
   Widget build(BuildContext context) {
@@ -404,16 +408,44 @@ class _SessionRail extends StatelessWidget {
                       onTap: () => onOpen(s),
                     ),
                   ),
+                // 空列表时显示引导链实时阶段（而不是误导性的「尚无会话」）
                 if (sessions.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.only(left: 4),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 4),
                     child: Center(
-                        child: Text('尚无会话 · 直接发送开始',
-                            style: TextStyle(color: Tech.inkFaint, fontSize: 11.5))),
+                      child: AnimatedBuilder(
+                        animation: zc,
+                        builder: (context, _) {
+                          final label = _linkPhaseLabel(zc);
+                          return Row(children: [
+                            if (zc.linkPhase != 'ready' &&
+                                zc.linkPhase != 'failed' &&
+                                zc.linkPhase != 'idle') ...[
+                              const SizedBox(
+                                width: 10,
+                                height: 10,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 1.4, color: Color(0xFF38BDF8)),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            Text(label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    color: zc.linkPhase == 'failed'
+                                        ? Tech.warn
+                                        : Tech.inkFaint,
+                                    fontSize: 11.5)),
+                          ]);
+                        },
+                      ),
+                    ),
                   ),
               ],
             ),
           ),
+          _RailIcon(icon: Icons.troubleshoot_rounded, tip: '链路诊断', onTap: onDiagnostics),
           _RailIcon(icon: Icons.add_comment_outlined, tip: '新对话', onTap: onNew),
           _RailIcon(icon: Icons.account_tree_outlined, tip: '子智能体', onTap: onSubagents),
           _RailIcon(icon: Icons.devices_other_rounded, tip: '设备', onTap: onDevices),
@@ -422,6 +454,18 @@ class _SessionRail extends StatelessWidget {
     );
   }
 }
+
+/// 引导链阶段的用户可读文案（idle / relay / bootstrap / bridge / handshake /
+/// ready / failed，见 [ZcodeAdapter.linkPhase]）。
+String _linkPhaseLabel(ZcodeAdapter zc) => switch (zc.linkPhase) {
+      'bootstrap' => 'relay 已配对 · 正在引导工作区…',
+      'bridge' => zc.linkPhaseDetail ?? '正在建立工作区桥…',
+      'handshake' => '正在握手会话协议…',
+      'relay' => zc.linkPhaseDetail ?? '链路重连中…',
+      'failed' => zc.linkPhaseDetail ?? '连接失败',
+      'ready' => '已连接 · 桌面端暂无会话，直接发送开始',
+      _ => '未连接',
+    };
 
 class _RailChip extends StatelessWidget {
   const _RailChip({
@@ -509,21 +553,79 @@ class _EmptyChat extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox.square(
-            dimension: 140,
-            child: MascotMedia(mascot: Mascot.catfox, size: 140),
+    return AnimatedBuilder(
+      animation: zc,
+      builder: (context, _) {
+        final phase = zc.linkPhase;
+        final failed = phase == 'failed';
+        final pending = phase != 'ready' && phase != 'failed' && phase != 'idle';
+        return Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox.square(
+                dimension: 140,
+                child: MascotMedia(mascot: Mascot.catfox, size: 140),
+              ),
+              const SizedBox(height: 12),
+              const Text('墨狐已就位', style: TextStyle(color: Color(0xFFF2F2F3), fontSize: 18, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 6),
+              const Text('在上方选择会话，或直接发送第一条消息',
+                  style: TextStyle(color: Tech.inkDim, fontSize: 12.5)),
+              // 引导链未就绪：实时阶段（让「已连接但没会话」一眼看出卡在哪一步）
+              if (pending || failed) ...[
+                const SizedBox(height: 14),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 300),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.04),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                          color: failed
+                              ? Tech.warn.withValues(alpha: 0.45)
+                              : Colors.white.withValues(alpha: 0.1),
+                          width: 0.8),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (pending) ...[
+                          const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 1.6, color: Color(0xFF38BDF8)),
+                          ),
+                          const SizedBox(width: 10),
+                        ] else ...[
+                          const Icon(Icons.error_outline_rounded,
+                              size: 16, color: Tech.warn),
+                          const SizedBox(width: 8),
+                        ],
+                        Flexible(
+                          child: Text(
+                            _linkPhaseLabel(zc),
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                                color: failed ? Tech.warn : Tech.inkDim,
+                                fontSize: 12,
+                                height: 1.35),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text('点右上角「链路诊断」查看协议步骤',
+                    style: TextStyle(color: Tech.inkFaint, fontSize: 11)),
+              ],
+            ],
           ),
-          const SizedBox(height: 12),
-          const Text('墨狐已就位', style: TextStyle(color: Color(0xFFF2F2F3), fontSize: 18, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 6),
-          const Text('在上方选择会话，或直接发送第一条消息',
-              style: TextStyle(color: Tech.inkDim, fontSize: 12.5)),
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -1395,8 +1497,140 @@ Future<void> _showModelSheet(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 设备 / 子智能体 sheets
+// 设备 / 子智能体 / 链路诊断 sheets
 // ═══════════════════════════════════════════════════════════════════════════
+
+/// 协议步骤诊断：relay → bootstrap → bridge → handshake → tasks →
+/// sessions-index 每步的状态，加最近日志（可复制）。
+Future<void> _showLinkDiagnostics(BuildContext context, ZcodeAdapter zc) {
+  return showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    builder: (ctx) => AnimatedBuilder(
+      animation: zc,
+      builder: (ctx, _) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(children: [
+                const Expanded(
+                  child: Text('ZCode 远控链路诊断',
+                      style: TextStyle(
+                          color: Tech.ink, fontSize: 16, fontWeight: FontWeight.w700)),
+                ),
+                TextButton(
+                  onPressed: () {
+                    final text = StringBuffer()
+                      ..writeln('phase: ${zc.linkPhase} ${zc.linkPhaseDetail ?? ''}')
+                      ..writeln('relay: ${zc.relayStateName}')
+                      ..writeln('sessionRows: ${zc.sessionRowCount}')
+                      ..writeln('--- steps ---');
+                    for (final s in zc.linkSteps) {
+                      text.writeln('${s.at.toIso8601String()} [${s.name}] ${s.state.name} ${s.detail}');
+                    }
+                    text.writeln('--- log ---');
+                    text.writeln(zc.debugLog().join('\n'));
+                    Clipboard.setData(ClipboardData(text: text.toString()));
+                    ScaffoldMessenger.of(ctx).showSnackBar(
+                        const SnackBar(content: Text('诊断信息已复制')));
+                  },
+                  child: const Text('复制', style: TextStyle(fontSize: 12.5)),
+                ),
+              ]),
+              const SizedBox(height: 4),
+              Text(
+                '阶段：${zc.linkPhase}  ·  relay：${zc.relayStateName}  ·  会话：${zc.sessionRowCount}',
+                style: const TextStyle(color: Tech.inkDim, fontSize: 12),
+              ),
+              if (zc.linkPhaseDetail != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(zc.linkPhaseDetail!,
+                      style: const TextStyle(color: Tech.warn, fontSize: 12)),
+                ),
+              const SizedBox(height: 10),
+              const Text('协议步骤',
+                  style: TextStyle(color: Tech.inkFaint, fontSize: 11.5)),
+              const SizedBox(height: 4),
+              if (zc.linkSteps.isEmpty)
+                const Text('（尚无步骤：进入 paired 后开始引导）',
+                    style: TextStyle(color: Tech.inkFaint, fontSize: 12))
+              else
+                for (final s in zc.linkSteps.reversed)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2.5),
+                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Icon(
+                        switch (s.state) {
+                          ZcodeLinkState.ok => Icons.check_circle_outline_rounded,
+                          ZcodeLinkState.failed => Icons.cancel_outlined,
+                          ZcodeLinkState.pending => Icons.timelapse_rounded,
+                        },
+                        size: 14,
+                        color: switch (s.state) {
+                          ZcodeLinkState.ok => Tech.ok,
+                          ZcodeLinkState.failed => Tech.bad,
+                          ZcodeLinkState.pending => const Color(0xFF38BDF8),
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 92,
+                        child: Text('${s.name}\n${_hms(s.at)}',
+                            style: const TextStyle(
+                                color: Tech.inkDim, fontSize: 11, height: 1.3)),
+                      ),
+                      Expanded(
+                        child: Text(s.detail,
+                            style: const TextStyle(
+                                color: Tech.ink, fontSize: 11.5, height: 1.3)),
+                      ),
+                    ]),
+                  ),
+              const SizedBox(height: 10),
+              const Text('最近日志',
+                  style: TextStyle(color: Tech.inkFaint, fontSize: 11.5)),
+              const SizedBox(height: 4),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 220),
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.35),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: SelectionArea(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: [
+                        for (final line in zc.debugLog().reversed.take(80).toList().reversed)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 1),
+                            child: Text(line,
+                                style: const TextStyle(
+                                    color: Tech.inkDim,
+                                    fontSize: 10,
+                                    fontFamily: 'monospace',
+                                    height: 1.3)),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+String _hms(DateTime t) =>
+    '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}:${t.second.toString().padLeft(2, '0')}';
 
 Future<void> _showDevices(BuildContext context, AppController controller) {
   final zc = controller.zcode;

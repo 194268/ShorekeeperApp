@@ -400,18 +400,47 @@ void main() {
   });
 
   group('rpc-frame 累积 ack（§18）', () {
-    test('部分进展也回累积 ackMessageSeq', () {
+    test('部分进展不 ACK；收齐才推进累积 ackMessageSeq', () {
       final payload = Uint8List.fromList(List.generate(512 * 1024 * 2, (i) => i & 0xFF));
       final enc = RpcFrameEncoder(bridgeSessionId: 'b1');
       final frames = enc.encode(OutgoingRpcMessage(payload, 5));
+      expect(frames, hasLength(2));
       final asm = RpcFrameAssembler();
       int? lastAck;
       for (final f in frames.take(frames.length - 1)) {
         lastAck = asm.ingest(f);
       }
-      expect(lastAck, 5); // 累积 ack 已含当前 messageSeq
+      // 未收齐：不 ACK —— 桌面 processAck 是累积语义，ACK 了未收齐的序号会丢数据
+      expect(lastAck, isNull);
       final finalAck = asm.ingest(frames.last);
       expect(finalAck, 5);
+      // 重复帧（对端没及时收到 ACK 的重传）：只重发当前水位
+      expect(asm.ingest(frames.last), 5);
+    });
+
+    test('乱序完成不越过空洞：后面先收齐也不 ACK，补齐后一次推进', () {
+      final enc = RpcFrameEncoder(bridgeSessionId: 'b1b');
+      final m1 = enc.encode(OutgoingRpcMessage(Uint8List.fromList(utf8.encode('one')), 1));
+      final m2 = enc.encode(OutgoingRpcMessage(
+          Uint8List.fromList(List.generate(512 * 1024 * 2, (i) => i & 0xFF)), 2));
+      final m3 = enc.encode(OutgoingRpcMessage(Uint8List.fromList(utf8.encode('three')), 3));
+      expect(m2, hasLength(2));
+      final asm = RpcFrameAssembler();
+      expect(asm.ingest(m1.single), 1);
+      expect(asm.ingest(m3.single), isNull); // 2 未到：3 收齐也不能确认
+      expect(asm.ingest(m2.first), isNull);
+      expect(asm.ingest(m2.last), 3); // 2 补齐 → 水位一次推到 3
+    });
+
+    test('首达分片即定水位起点（不能等首个完成）', () {
+      final enc = RpcFrameEncoder(bridgeSessionId: 'b1c');
+      final big1 = enc.encode(OutgoingRpcMessage(
+          Uint8List.fromList(List.generate(512 * 1024 * 2, (i) => i & 0x7F)), 1));
+      final small2 = enc.encode(OutgoingRpcMessage(Uint8List.fromList(utf8.encode('s')), 2));
+      final asm = RpcFrameAssembler();
+      expect(asm.ingest(big1.first), isNull); // 1 的首片到达 → 起点 = 1
+      expect(asm.ingest(small2.single), isNull); // 2 先完成：不越过 1
+      expect(asm.ingest(big1.last), 2);
     });
 
     test('seq gap 触发 onGap（bridge-degraded 依据）', () {

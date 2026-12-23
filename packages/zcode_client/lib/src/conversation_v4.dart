@@ -96,6 +96,19 @@ Map<String, dynamic> buildClientHello({
       },
     };
 
+/// workspaceKey 现算（桌面 `Qe`/宿主 `zr`：`workspaceIdentity?.trim() || workspacePath`）。
+///
+/// 桌面 4.2.1 的 workspace 列表项里**没有** workspaceKey 字段——开桥必须带这个
+/// 现算值，旧实现读不存在的键后回落到 path，带 identity 的工作区会开桥失败
+/// （桌面报「目标工作区不在当前桌面窗口中」）。
+String zcodeWorkspaceKey(Map<String, dynamic> workspace) {
+  final identity = (workspace['workspaceIdentity']?.toString() ?? '').trim();
+  if (identity.isNotEmpty) return identity;
+  final path = (workspace['workspacePath']?.toString() ?? '').trim();
+  if (path.isNotEmpty) return path;
+  return (workspace['workspaceKey']?.toString() ?? '').trim();
+}
+
 /// workspace 订阅 scope（通道面）：identity?.trim() ?? path —— 桌面 bundle
 /// `yj = resolveWorkspaceKey`：`t.workspaceIdentity?.trim() || t.workspacePath`。
 /// workspaceKey 只用于 relay 控制层开桥，**永不进入 scope/topic**。
@@ -348,27 +361,39 @@ class V4CasSender {
 // ---------------- wire 帧（complete/fragment）组装 ----------------
 
 /// topic wire 帧分片组装器（§5.2：logicalFrameId 聚片、crc32、16MB、1024 片）。
+///
+/// 宽松规则对齐社区可工作实现：`logicalFrameId`/`fragmentIndex`/`fragmentCount`/
+/// `dataBase64` 必需；`logicalBytes`/`checksum` **出现才校验**（桌面 4.2.1 的
+/// 事件 wire 帧不一定携带，旧实现缺一即丢帧 → 会话流无声中断）。
 class TopicWireAssembler {
+  TopicWireAssembler({this.maxBytes = V4Const.topicMaxBytes});
   final Map<String, _TopicAssembly> _staged = {};
 
-  /// 喂入 wire 帧载荷（v4/conversation/frame 通知的 params）。
+  /// 单逻辑帧上限（默认 16MB）。
+  final int maxBytes;
+
+  /// 喂入 wire 帧载荷（onDynamic*Frame 事件参数）。
   /// complete 直接返回内层帧；fragment 收齐返回，否则 null。
   Map<String, dynamic>? ingest(Map<String, dynamic> wire) {
     final kind = wire['kind']?.toString();
     if (kind == 'complete') {
-      return wire['frame'] as Map<String, dynamic>?;
+      final frame = wire['frame'];
+      return frame is Map<String, dynamic> ? frame : null;
     }
     if (kind != 'fragment') return null;
     final id = wire['logicalFrameId']?.toString() ?? '';
     final idx = _intOf(wire['fragmentIndex']) ?? -1;
     final count = _intOf(wire['fragmentCount']) ?? -1;
-    final logicalBytes = _intOf(wire['logicalBytes']) ?? -1;
+    final logicalBytes = _intOf(wire['logicalBytes']);
     final dataB64 = wire['dataBase64']?.toString() ?? '';
     final checksum =
         (wire['checksum'] as Map<String, dynamic>?)?['value']?.toString() ?? '';
     if (id.isEmpty || count <= 0 || count > V4Const.topicMaxFragments) return null;
     if (idx < 0 || idx >= count) return null;
-    if (logicalBytes <= 0 || logicalBytes > V4Const.topicMaxBytes) return null;
+    if (logicalBytes != null &&
+        (logicalBytes <= 0 || logicalBytes > maxBytes)) {
+      return null;
+    }
 
     final asm = _staged.putIfAbsent(
         id, () => _TopicAssembly(count, logicalBytes, checksum));
@@ -376,18 +401,30 @@ class TopicWireAssembler {
       _staged.remove(id);
       return null;
     }
-    final bytes = base64Decode(dataB64);
+    final Uint8List bytes;
+    try {
+      bytes = base64Decode(dataB64);
+    } catch (_) {
+      _staged.remove(id);
+      return null;
+    }
     asm.parts[idx] = bytes;
+    final total = asm.parts.values.fold<int>(0, (a, p) => a + p.length);
+    if (total > maxBytes) {
+      _staged.remove(id);
+      return null;
+    }
     if (asm.parts.length == count) {
       _staged.remove(id);
-      final full = Uint8List(logicalBytes);
+      if (logicalBytes != null && total != logicalBytes) return null;
+      final full = Uint8List(total);
       var off = 0;
       for (var i = 0; i < count; i++) {
         final p = asm.parts[i]!;
         full.setRange(off, off + p.length, p);
         off += p.length;
       }
-      if (crc32Hex(full) != checksum) return null;
+      if (checksum.isNotEmpty && crc32Hex(full) != checksum) return null;
       try {
         final j = jsonDecode(utf8.decode(full));
         return j is Map<String, dynamic> ? j : null;
@@ -404,7 +441,7 @@ class TopicWireAssembler {
 class _TopicAssembly {
   _TopicAssembly(this.count, this.logicalBytes, this.checksum);
   final int count;
-  final int logicalBytes;
+  final int? logicalBytes;
   final String checksum;
   final Map<int, Uint8List> parts = {};
 }
