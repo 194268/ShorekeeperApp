@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter;
 
+import 'package:flutter/gestures.dart' show VelocityTracker;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/scheduler.dart';
@@ -257,8 +258,11 @@ class TechScrollBehavior extends MaterialScrollBehavior {
       child; // 回弹物理自带 overshoot；边缘反馈交给 TechScrollFeedback
 }
 
-/// 列表/页面滑动「边缘反馈」：滚到上下边缘继续用力 → 触觉震动 + 边缘辉光条闪烁。
-/// 包在任意 Scrollable 外即可（也可全局包一层）。
+/// 列表/页面滑动反馈 v2（复测 #4：要「真机可感知」）：
+/// ① **滚动彗星**——右缘发光位置指示器，滚动期间恒亮（旧版只在撞边瞬间闪，
+///   正常滑动全程无反馈）；停止滚动 600ms 后淡出；
+/// ② 边缘辉光 + 触觉——滚到上下边缘继续用力时触发；
+/// ③ 惯性回弹物理由全局 [TechScrollBehavior] 提供。
 class TechScrollFeedback extends StatefulWidget {
   const TechScrollFeedback({super.key, required this.child, this.color});
 
@@ -277,6 +281,19 @@ class _TechScrollFeedbackState extends State<TechScrollFeedback>
       AnimationController(vsync: this, duration: const Duration(milliseconds: 520));
   Duration _lastHaptic = Duration.zero;
   final Stopwatch _hapticGate = Stopwatch()..start();
+
+  // ── 滚动彗星（右缘位置指示器）──
+  late final Ticker _cometTicker = createTicker(_cometTick);
+  double _cometAlpha = 0;
+  double? _frac; // 滚动进度 0..1
+
+  void _cometTick(Duration elapsed) {
+    if (_cometAlpha <= 0) {
+      _cometTicker.stop();
+      return;
+    }
+    setState(() => _cometAlpha = (_cometAlpha - 0.06).clamp(0.0, 1.0));
+  }
 
   bool _feedback(ScrollNotification n, bool top) {
     final atEdge = top
@@ -299,6 +316,7 @@ class _TechScrollFeedbackState extends State<TechScrollFeedback>
   @override
   void dispose() {
     _glow.dispose();
+    _cometTicker.dispose();
     super.dispose();
   }
 
@@ -314,12 +332,80 @@ class _TechScrollFeedbackState extends State<TechScrollFeedback>
           _feedback(n, true);
           _feedback(n, false);
         }
+        // 彗星：滚动期间恒亮（用户在动的每帧都刷新），停止后渐隐
+        if (n is ScrollUpdateNotification || n is OverscrollNotification) {
+          final max = n.metrics.maxScrollExtent - n.metrics.minScrollExtent;
+          if (max > 1) {
+            final f = (n.metrics.pixels / max).clamp(0.0, 1.0);
+            final show = (n.metrics.pixels > n.metrics.minScrollExtent + 1) &&
+                (n.metrics.pixels < n.metrics.maxScrollExtent - 1);
+            if ((f != _frac || _cometAlpha < 1) && show) {
+              setState(() {
+                _frac = f;
+                _cometAlpha = 1;
+              });
+              if (!_cometTicker.isActive) _cometTicker.start();
+            }
+          }
+        }
         return false;
       },
       child: Stack(
         fit: StackFit.expand,
         children: [
           widget.child,
+          // 右缘滚动彗星（位置指示 + 发光尾迹）
+          if (_frac != null && _cometAlpha > 0)
+            Positioned(
+              right: 2,
+              top: 0,
+              bottom: 0,
+              child: IgnorePointer(
+                child: LayoutBuilder(builder: (context, cons) {
+                  final track = cons.maxHeight - 72;
+                  final y = 36 + track * _frac!;
+                  return Stack(children: [
+                    Positioned(
+                      top: y - 16,
+                      right: 0,
+                      child: Container(
+                        width: 3,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(3),
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              color.withValues(alpha: 0),
+                              color.withValues(alpha: 0.55 * _cometAlpha),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: y - 5,
+                      right: 0,
+                      child: Container(
+                        width: 4.5,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(4),
+                          color: color.withValues(alpha: 0.9 * _cometAlpha),
+                          boxShadow: [
+                            BoxShadow(
+                              color: color.withValues(alpha: 0.6 * _cometAlpha),
+                              blurRadius: 7,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ]);
+                }),
+              ),
+            ),
           // 顶/底边缘辉光（overscroll 时闪一下）
           Positioned(
             top: 0,
@@ -379,6 +465,205 @@ class _TechScrollFeedbackState extends State<TechScrollFeedback>
   }
 }
 
+/// 滑动风纹（复测 #4：首页轮播等横向 Scrollable 的「跟手」视觉反馈）——
+/// 拖拽/甩动期间按滚动速度在滚动轴两侧画速度线 + 侧缘辉光，方向与速度
+/// 实时跟随手指；停止后 ~0.3s 淡出。挂在 Scrollable 外一层即可，
+/// 只响应 depth 0 的滚动通知，不与轮播手势竞争。
+class SwipeStreakScope extends StatefulWidget {
+  const SwipeStreakScope({
+    super.key,
+    required this.child,
+    this.color,
+    this.axis = Axis.horizontal,
+  });
+
+  final Widget child;
+  final Color? color;
+  final Axis axis;
+
+  @override
+  State<SwipeStreakScope> createState() => _SwipeStreakScopeState();
+}
+
+class _SwipeStreakScopeState extends State<SwipeStreakScope>
+    with SingleTickerProviderStateMixin {
+  late final Ticker _ticker = createTicker(_tick);
+  final _FrameClock _frame = _FrameClock();
+
+  /// 平滑滚动速度（逻辑 px/帧；带符号：+ = 向页序增大方向滚）。
+  double _v = 0;
+  bool _live = false; // 有滚动活动
+  double? _lastPixels;
+  double _alpha = 0;
+
+  void _tick(Duration elapsed) {
+    // 惯性衰减：无新滚动帧 → 速度与透明度一起回落
+    _v *= 0.88;
+    if (_alpha > 0) {
+      _alpha = _live ? 1 : (_alpha - 0.08).clamp(0.0, 1.0);
+    }
+    if (!_live && _alpha <= 0 && _v.abs() < 0.5) {
+      _ticker.stop();
+      _alpha = 0;
+      _v = 0;
+    }
+    _frame.tick();
+  }
+
+  bool _onNotification(ScrollNotification n) {
+    if (n.depth != 0 || !n.metrics.hasContentDimensions) return false;
+    if (n.metrics.axis != widget.axis) return false;
+    if (n is ScrollStartNotification) {
+      _lastPixels = n.metrics.pixels;
+      _live = true;
+      if (!_ticker.isActive) _ticker.start();
+    } else if (n is ScrollUpdateNotification) {
+      final lp = _lastPixels;
+      _lastPixels = n.metrics.pixels;
+      if (lp != null) _v = _v * 0.6 + (n.metrics.pixels - lp) * 0.4;
+      _live = true;
+      _alpha = 1;
+      if (!_ticker.isActive) _ticker.start();
+    } else if (n is ScrollEndNotification) {
+      _live = false;
+    }
+    return false;
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    _frame.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.color ?? Theme.of(context).colorScheme.primary;
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onNotification,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          widget.child,
+          Positioned.fill(
+            child: IgnorePointer(
+              child: RepaintBoundary(
+                child: AnimatedBuilder(
+                  animation: _frame,
+                  builder: (context, _) => CustomPaint(
+                    painter: _SwipeStreakPainter(
+                      v: _v,
+                      alpha: _alpha * (_v.abs() / 26).clamp(0.0, 1.0),
+                      axis: widget.axis,
+                      color: color,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 风纹 painter：滚动越快线越长越亮；方向取速度符号。
+class _SwipeStreakPainter extends CustomPainter {
+  _SwipeStreakPainter({
+    required this.v,
+    required this.alpha,
+    required this.axis,
+    required this.color,
+  });
+
+  final double v;
+  final double alpha;
+  final Axis axis;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (alpha <= 0.01) return;
+    final w = size.width, h = size.height;
+    final sign = v.isNegative ? -1.0 : 1.0;
+    final speed = v.abs();
+    final paint = Paint()
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = 1.6;
+    // 沿滚动轴向的速度线：两排（上下/左右边缘各一排），长度 ∝ 速度
+    const rows = 7;
+    for (var i = 0; i < rows; i++) {
+      final u = (i + 0.5) / rows;
+      // 每条线有自己的相位（错落）；长度随速度伸缩
+      final phase = math.sin(i * 2.7) * 0.35 + 0.65;
+      final len = (22 + speed * 1.4) * phase;
+      final lineAlpha = alpha * (0.16 + 0.20 * phase);
+      if (axis == Axis.horizontal) {
+        final y = h * (0.16 + 0.68 * u);
+        // 方向：向页序增大滚（内容左移）→ 线从右往左追
+        final cx = w * (0.5 + (i.isEven ? 0.26 : -0.26));
+        paint.color = (i.isEven ? color : Colors.white).withValues(alpha: lineAlpha);
+        canvas.drawLine(
+            Offset(cx - sign * len / 2, y), Offset(cx + sign * len / 2, y), paint);
+      } else {
+        final x = w * (0.16 + 0.68 * u);
+        final cy = h * (0.5 + (i.isEven ? 0.26 : -0.26));
+        paint.color = (i.isEven ? color : Colors.white).withValues(alpha: lineAlpha);
+        canvas.drawLine(
+            Offset(x, cy - sign * len / 2), Offset(x, cy + sign * len / 2), paint);
+      }
+    }
+    // 侧缘辉光：向页序增大滚 → 右缘亮（水平）/下缘亮（垂直）
+    final lead = sign > 0 ? 1.0 : 0.0;
+    final (glowRect, grad) = axis == Axis.horizontal
+        ? (
+            Rect.fromLTWH(w - 70, 0, 70, h),
+            LinearGradient(
+              begin: Alignment.centerRight,
+              end: Alignment.centerLeft,
+              colors: [color.withValues(alpha: 0.20 * alpha), color.withValues(alpha: 0)],
+            )
+          )
+        : (
+            Rect.fromLTWH(0, h - 70, w, 70),
+            LinearGradient(
+              begin: Alignment.bottomCenter,
+              end: Alignment.topCenter,
+              colors: [color.withValues(alpha: 0.18 * alpha), color.withValues(alpha: 0)],
+            )
+          );
+    if (lead > 0) {
+      canvas.drawRect(glowRect, Paint()..shader = grad.createShader(glowRect));
+    }
+    final (glowRect2, grad2) = axis == Axis.horizontal
+        ? (
+            Rect.fromLTWH(0, 0, 70, h),
+            LinearGradient(
+              begin: Alignment.centerLeft,
+              end: Alignment.centerRight,
+              colors: [color.withValues(alpha: 0.20 * alpha), color.withValues(alpha: 0)],
+            )
+          )
+        : (
+            Rect.fromLTWH(0, 0, w, 70),
+            LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [color.withValues(alpha: 0.18 * alpha), color.withValues(alpha: 0)],
+            )
+          );
+    if (lead == 0) {
+      canvas.drawRect(glowRect2, Paint()..shader = grad2.createShader(glowRect2));
+    }
+  }
+
+  @override
+  bool shouldRepaint(_SwipeStreakPainter old) =>
+      old.v != v || old.alpha != alpha || old.color != color;
+}
+
 /// 左缘滑动返回（iOS 同款）：从屏幕左缘 56px 内横向拖动 → 页面跟手位移 +
 /// 触发瞬间轻触觉，松手超过 1/3 宽或高速甩出 → pop，否则弹回。
 ///
@@ -408,6 +693,10 @@ class _SwipeBackScopeState extends State<SwipeBackScope>
   bool _candidate = false; // 指针按住且起手在左缘
   bool _dragging = false;
 
+  /// 复测 #4：松手速度追踪——旧实现 onPointerUp 固定传 0，「快速甩出」分支
+  /// 永远不触发，滑动返回只剩拖过 30% 宽一条慢路，体感「无感」。
+  final VelocityTracker _tracker = VelocityTracker.withKind(ui.PointerDeviceKind.touch);
+
   static const _edgeZone = 56.0;
   static const _activateDx = 14.0;
 
@@ -419,14 +708,19 @@ class _SwipeBackScopeState extends State<SwipeBackScope>
   void _onDown(PointerDownEvent e) {
     if (!widget.enabled || !_canPop()) return;
     _candidate = e.localPosition.dx <= _edgeZone;
-    if (_candidate) _start = e.localPosition;
+    if (_candidate) {
+      _start = e.localPosition;
+      _tracker.addPosition(e.timeStamp, e.position);
+    }
   }
 
   void _onMove(PointerMoveEvent e) {
-    if (!_candidate || _dragging) {
-      if (_dragging) _applyDrag(e);
+    if (_dragging) {
+      _tracker.addPosition(e.timeStamp, e.position);
+      _applyDrag(e);
       return;
     }
+    if (!_candidate) return;
     final dx = e.localPosition.dx - _start.dx;
     final dy = e.localPosition.dy - _start.dy;
     if (dy.abs() > dx.abs() * 1.2 && dy.abs() > 12) {
@@ -459,6 +753,7 @@ class _SwipeBackScopeState extends State<SwipeBackScope>
     final far = _dragDx > w * 0.30;
     final fast = velocityDx > 900 && _dragDx > 24;
     if (far || fast) {
+      HapticFeedback.mediumImpact();
       _c.forward(from: (_dragDx / w).clamp(0.0, 1.0)).then((_) {
         if (mounted && _canPop()) Navigator.of(context).maybePop();
         _c.reset();
@@ -503,7 +798,10 @@ class _SwipeBackScopeState extends State<SwipeBackScope>
       behavior: HitTestBehavior.translucent,
       onPointerDown: _onDown,
       onPointerMove: _onMove,
-      onPointerUp: (e) => _finish(0),
+      onPointerUp: (e) {
+        final v = _tracker.getVelocity().pixelsPerSecond.dx;
+        _finish(_dragging ? v : 0);
+      },
       onPointerCancel: (e) {
         if (_dragging) {
           _dragging = false;

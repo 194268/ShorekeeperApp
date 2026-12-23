@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../design/tech_theme.dart';
 import 'mascots.dart';
@@ -93,12 +94,17 @@ class _MascotMediaState extends State<MascotMedia> {
   void _tap() {
     if (widget.onNavigate != null) return; // 复测 #9：导航热区在外层
     final resp = _tapResponse[widget.mascot];
-    if (resp != null) {
+    // 复测 #7：点击必须**每次有不同动作**（DSH 逻辑）。旧实现只要有「点击回应」
+    // 专属帧就每次都放同一张 → 用户看到小人永远做同一个动作。
+    // 现在：正在放回应帧（或无回应帧）→ 切下一张 gif；否则放回应帧。交替进行。
+    if (resp != null && !_showingTap) {
+      HapticFeedback.selectionClick();
       setState(() {
         _showingTap = true;
         _nextSwitchAt = DateTime.now().add(const Duration(milliseconds: 2600));
       });
     } else if (_bag.isNotEmpty) {
+      HapticFeedback.selectionClick();
       setState(() {
         _showingTap = false;
         _advance();

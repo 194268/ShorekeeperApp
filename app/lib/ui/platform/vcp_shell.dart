@@ -308,6 +308,10 @@ class _VcpShellState extends State<VcpShell> {
       ),
       child: Scaffold(
         backgroundColor: Colors.transparent,
+        // 复测 #6（第三轮）：背景层必须**固定在 Scaffold 底层不随键盘升降**——
+        // 旧默认 true 时键盘弹起 body 收缩，VcpAmbient 整层被顶上去。
+        // false 后背景恒定全屏；只有输入栏自己垫 viewInsets 上浮。
+        resizeToAvoidBottomInset: false,
         appBar: PreferredSize(
           preferredSize: const Size.fromHeight(56),
           child: Container(
@@ -621,8 +625,11 @@ class _VcpShellState extends State<VcpShell> {
   // ═══════════════ 输入栏（复测 #5：打断按钮移到此处） ═══════════════
 
   Widget _inputBar(BuildContext context) {
+    // 复测 #6（第三轮）：Scaffold 已改 resizeToAvoidBottomInset:false（背景
+    // 不再随键盘收缩上移）——输入栏自己垫 viewInsets，浮在键盘上方。
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      padding: EdgeInsets.fromLTRB(
+          16, 0, 16, 12 + MediaQuery.viewInsetsOf(context).bottom),
       child: Row(
         children: [
           Expanded(
@@ -1183,7 +1190,13 @@ class _VcpAmbientState extends State<VcpAmbient> with SingleTickerProviderStateM
 
   @override
   Widget build(BuildContext context) {
-    return CustomPaint(painter: _VcpAmbientPainter(_t, repaint: _frame));
+    // 复测 #6（第三轮）根因：旧实现 `_frame.tick()` 只让**同一个 painter 实例**
+    // 重复重绘 —— t 在 build 时取定、build 永不重跑 → 每帧画同一帧（静止）。
+    // 修复：AnimatedBuilder 驱动，每帧用新 t 重建 painter（与首页星球同路径）。
+    return AnimatedBuilder(
+      animation: _frame,
+      builder: (context, _) => CustomPaint(painter: _VcpAmbientPainter(_t)),
+    );
   }
 }
 
@@ -1328,14 +1341,18 @@ class _WaveDividerState extends State<WaveDivider> with SingleTickerProviderStat
 
   @override
   Widget build(BuildContext context) {
-    return CustomPaint(
-      painter: _WaveDividerPainter(color: widget.color, t: _t, repaint: _frame),
+    // 复测 #6（第三轮）：同 VcpAmbient——repaint ≠ 动，t 必须随帧更新
+    return AnimatedBuilder(
+      animation: _frame,
+      builder: (context, _) => CustomPaint(
+        painter: _WaveDividerPainter(color: widget.color, t: _t),
+      ),
     );
   }
 }
 
 class _WaveDividerPainter extends CustomPainter {
-  _WaveDividerPainter({required this.color, required this.t, required Listenable repaint})
+  _WaveDividerPainter({required this.color, required this.t, Listenable? repaint})
       : super(repaint: repaint);
 
   final Color color;

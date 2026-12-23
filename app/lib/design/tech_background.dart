@@ -136,6 +136,21 @@ class _TechBackgroundState extends State<TechBackground>
             ),
           ),
         ),
+        // 复测 #5：平台细节层——每个平台自己的背景细节（数据流/墨轨/星云），
+        // 不能只换底色。全局基底（skin==null）不画。
+        if (widget.skin != null)
+          AnimatedBuilder(
+            animation: _clock,
+            builder: (context, _) => RepaintBoundary(
+              child: CustomPaint(
+                painter: _PlatformDetailPainter(
+                  t: _clock.t,
+                  skin: _skinAt(_blend),
+                  intensity: widget.intensity,
+                ),
+              ),
+            ),
+          ),
         // 扫描线 + 暗角（静态层，不随帧重绘）
         const CustomPaint(painter: _ScanlinePainter()),
         widget.child,
@@ -310,6 +325,184 @@ class _TechBackgroundPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_TechBackgroundPainter old) => old.t != t || old.intensity != intensity;
+}
+
+/// 平台细节层（复测 #5）：背景不能只换底色——每个平台画自己的细节。
+///
+/// - DSH（宝蓝）：竖列下落的十六进制数据流（矩阵雨式）+ 亮度脉冲的数据块；
+/// - ZCode（墨黑白）：漂移的墨轨笔触 + 悬浮代码字符流（{} ; => null）；
+/// - AG（星空紫蓝）：星云团 + 闪烁星点 + 偶发流星。
+class _PlatformDetailPainter extends CustomPainter {
+  _PlatformDetailPainter({
+    required this.t,
+    required this.skin,
+    required this.intensity,
+  });
+
+  final double t;
+  final PlatformSkin skin;
+  final double intensity;
+
+  /// 字形 painter 缓存（painter 每帧重建，缓存挂类级）。
+  static final Map<String, TextPainter> _glyphs = {};
+
+  TextPainter _glyph(String ch, double size, Color color) {
+    final key = '$ch|${size.round()}|${color.toARGB32()}';
+    return _glyphs.putIfAbsent(key, () {
+      final tp = TextPainter(
+        text: TextSpan(
+            text: ch,
+            style: TextStyle(
+                color: color,
+                fontSize: size,
+                fontFamily: 'monospace',
+                fontWeight: FontWeight.w600)),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      return tp;
+    });
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final w = size.width, h = size.height;
+    final k = intensity;
+    switch (skin.id) {
+      case PlatformId.dsh:
+        _paintDataStream(canvas, w, h, k);
+      case PlatformId.zcode:
+        _paintInkTracks(canvas, w, h, k);
+      case PlatformId.ag:
+        _paintNebula(canvas, w, h, k);
+    }
+  }
+
+  // ── DSH：十六进制数据流（竖列下落）──
+  void _paintDataStream(Canvas canvas, double w, double h, double k) {
+    const glyphs = '0123456789ABCDEF';
+    const cols = 6;
+    for (var c = 0; c < cols; c++) {
+      final x = w * (0.09 + c * 0.16) + math.sin(t * 0.3 + c * 1.9) * 6;
+      final speed = 0.045 + (c % 3) * 0.016;
+      final head = ((t * speed + c * 0.41) % 1.4) - 0.2; // 列头归一位置
+      final n = 6; // 每列字数
+      for (var i = 0; i < n; i++) {
+        final u = head - i * 0.045;
+        if (u < -0.05 || u > 1.05) continue;
+        final y = h * u;
+        final fade = (1 - i / n).clamp(0.0, 1.0);
+        final ch = glyphs[(c * 7 + i * 3 + ((t * 2).floor() * (c + 1)) ~/ 2) % 16];
+        final alpha = 0.30 * fade * k;
+        _glyph(ch, 11, Tech.cyan.withValues(alpha: alpha))
+            .paint(canvas, Offset(x, y));
+      }
+      // 列头亮块
+      if (head > 0 && head < 1) {
+        canvas.drawRect(
+            Rect.fromLTWH(x - 1, h * head - 3, 10, 3),
+            Paint()..color = Colors.white.withValues(alpha: 0.55 * k));
+      }
+    }
+  }
+
+  // ── ZCode：墨轨笔触 + 代码字符流 ──
+  void _paintInkTracks(Canvas canvas, double w, double h, double k) {
+    // 墨轨：宽幅竖向淡墨笔触（灰阶，缓慢漂移）
+    for (var i = 0; i < 4; i++) {
+      final x = w * (0.14 + i * 0.24) + math.sin(t * 0.12 + i * 2.3) * 14;
+      final sway = math.sin(t * 0.2 + i * 1.4) * 10;
+      final path = Path()
+        ..moveTo(x, -20);
+      for (var s = 0; s <= 8; s++) {
+        final yy = h * (s / 8) * 1.1 - 10;
+        path.quadraticBezierTo(
+            x + sway * math.sin(s * 1.7 + i), yy - h * 0.06, x + sway * 0.4, yy);
+      }
+      canvas.drawPath(
+          path,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 14 - i * 2
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9)
+            ..color = Colors.white.withValues(alpha: (0.035 + 0.012 * i) * k));
+    }
+    // 代码字符流：缓慢上浮的代码符号
+    const tokens = ['{', '}', ';', '=>', '()', 'null', 'if', '::', '<>', 'async'];
+    for (var i = 0; i < tokens.length; i++) {
+      final speed = 0.012 + (i % 4) * 0.004;
+      final p = (t * speed + i * 0.37) % 1.15;
+      final x = w * (((i * 0.211 + 0.07) % 1.0)) + math.sin(t * 0.3 + i * 2.2) * 10;
+      final y = h * (1.1 - p);
+      final a = math.sin((p / 1.15) * math.pi) * 0.16 * k;
+      _glyph(tokens[i], 12, Colors.white.withValues(alpha: a))
+          .paint(canvas, Offset(x, y));
+    }
+  }
+
+  // ── AG：星云 + 星点 + 流星 ──
+  void _paintNebula(Canvas canvas, double w, double h, double k) {
+    // 星云团（紫蓝大团雾）
+    for (var i = 0; i < 3; i++) {
+      final cx = w * (0.22 + 0.3 * i) + math.sin(t * 0.05 + i * 2.0) * 24;
+      final cy = h * (0.24 + 0.26 * ((i * 1.7) % 1.0)) +
+          math.cos(t * 0.07 + i) * 16;
+      final r = w * (0.30 + 0.08 * i);
+      canvas.drawCircle(
+          Offset(cx, cy),
+          r,
+          Paint()
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 26)
+            ..shader = RadialGradient(colors: [
+              (i.isEven ? const Color(0xFF8B7CFF) : const Color(0xFF5A6DFF))
+                  .withValues(alpha: 0.10 * k),
+              (i.isEven ? const Color(0xFF8B7CFF) : const Color(0xFF5A6DFF))
+                  .withValues(alpha: 0),
+            ]).createShader(Rect.fromCircle(center: Offset(cx, cy), radius: r)));
+    }
+    // 星点（四芒闪烁）
+    for (var i = 0; i < 34; i++) {
+      final sx = w * ((i * 0.6180339887) % 1.0);
+      final sy = h * ((i * 0.3819660113) % 1.0);
+      final tw = math.sin(t * (1.1 + (i % 5) * 0.35) + i * 2.1);
+      final a = (0.16 + 0.5 * (tw * 0.5 + 0.5)) * k;
+      final r = 0.8 + (i % 3) * 0.6;
+      canvas.drawCircle(Offset(sx, sy), r,
+          Paint()..color = Colors.white.withValues(alpha: a));
+      if (tw > 0.82) {
+        // 亮星四芒
+        canvas.drawLine(
+            Offset(sx - r * 4, sy), Offset(sx + r * 4, sy),
+            Paint()..color = Colors.white.withValues(alpha: a * 0.7));
+        canvas.drawLine(
+            Offset(sx, sy - r * 4), Offset(sx, sy + r * 4),
+            Paint()..color = Colors.white.withValues(alpha: a * 0.7));
+      }
+    }
+    // 流星（每 ~7s 一颗，斜划）
+    final period = 7.0;
+    final u = (t % period) / period;
+    if (u < 0.18) {
+      final p = u / 0.18;
+      final mx = w * (0.15 + 0.7 * p);
+      final my = h * (0.10 + 0.32 * p);
+      final tail = Offset(-w * 0.08, -h * 0.05);
+      canvas.drawLine(
+          Offset(mx, my),
+          Offset(mx + tail.dx, my + tail.dy),
+          Paint()
+            ..strokeWidth = 1.6
+            ..strokeCap = StrokeCap.round
+            ..shader = LinearGradient(colors: [
+              Colors.white.withValues(alpha: 0.85 * k * math.sin(p * math.pi)),
+              Colors.white.withValues(alpha: 0),
+            ]).createShader(Rect.fromPoints(Offset(mx, my), Offset(mx + tail.dx, my + tail.dy))));
+    }
+  }
+
+  @override
+  bool shouldRepaint(_PlatformDetailPainter old) =>
+      old.t != t || old.intensity != intensity || old.skin != skin;
 }
 
 /// 扫描线 + 暗角（静态层）。

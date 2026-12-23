@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
 
 import '../design/effects.dart';
@@ -44,8 +45,11 @@ class _SelectorPageState extends State<SelectorPage> {
     super.dispose();
   }
 
-  void _onPageChanged(int vi) =>
-      setState(() => _index = vi % PlatformSkin.all.length);
+  void _onPageChanged(int vi) {
+    setState(() => _index = vi % PlatformSkin.all.length);
+    // 复测 #4：换页触觉——滑动换平台时指尖有一下轻叩，配合风纹可感知
+    HapticFeedback.selectionClick();
+  }
 
   Future<void> _enter(PlatformSkin skin, {AgentSessionSummary? session}) async {
     final context_ = context;
@@ -145,6 +149,12 @@ class _VcpOrbState extends State<_VcpOrb> with SingleTickerProviderStateMixin {
   /// 复测需求：环绕动效必须**永续运动**——不随首页水平滑动换页而停成固定形态。
   /// 独立 AnimationController（repeat 永不停）+ RepaintBoundary 隔离：
   /// PageView 拖拽引发的整页重建不影响这层的帧时钟。
+  ///
+  /// 复测根因（第三轮）：旧实现把 `t: _c.value` 在 build 时取定、只靠
+  /// `repaint: _c` 触发重绘 —— 重绘的是**同一个 painter 实例**，t 永远是
+  /// build 那一刻的旧值 → 每帧都画同一帧（静止快照）。星球粒子走
+  /// AnimatedBuilder 每帧拿新 t 所以会动，VCP 走的这条路径不会。
+  /// 修复：与星球同路径——AnimatedBuilder 驱动，每帧重建 painter 带新 t。
   late final AnimationController _c =
       AnimationController(vsync: this, duration: const Duration(seconds: 9))..repeat();
 
@@ -157,10 +167,14 @@ class _VcpOrbState extends State<_VcpOrb> with SingleTickerProviderStateMixin {
   @override
   Widget build(BuildContext context) {
     const dim = 176.0;
-    return SizedBox(
-      width: dim,
-      height: dim - 6,
-      child: Stack(
+    return AnimatedBuilder(
+      animation: _c,
+      builder: (context, _) {
+        final t = _c.value;
+        return SizedBox(
+          width: dim,
+          height: dim - 6,
+          child: Stack(
         alignment: Alignment.center,
         children: [
           // 远端层：轨道背面粒子 + 光带（粒子绕行 sin<0 时画在这层 → 被头像遮挡）
@@ -168,7 +182,7 @@ class _VcpOrbState extends State<_VcpOrb> with SingleTickerProviderStateMixin {
             child: SizedBox.square(
               dimension: dim,
               child: CustomPaint(
-                painter: _OrbitRibbonPainter(t: _c.value, farSide: true, repaint: _c),
+                painter: _OrbitRibbonPainter(t: t, farSide: true),
               ),
             ),
           ),
@@ -208,7 +222,7 @@ class _VcpOrbState extends State<_VcpOrb> with SingleTickerProviderStateMixin {
             child: IgnorePointer(
               child: RepaintBoundary(
                 child: CustomPaint(
-                  painter: _OrbitRibbonPainter(t: _c.value, farSide: false, repaint: _c),
+                  painter: _OrbitRibbonPainter(t: t, farSide: false),
                 ),
               ),
             ),
@@ -220,13 +234,15 @@ class _VcpOrbState extends State<_VcpOrb> with SingleTickerProviderStateMixin {
           ),
         ],
       ),
+        );
+      },
     );
   }
 }
 
 /// 环绕光带 + 星屑粒子（[farSide]=true 画远端半轨道，false 画近端）。
 class _OrbitRibbonPainter extends CustomPainter {
-  _OrbitRibbonPainter({required this.t, required this.farSide, required Listenable repaint})
+  _OrbitRibbonPainter({required this.t, required this.farSide, Listenable? repaint})
       : super(repaint: repaint);
 
   final double t;
@@ -319,7 +335,9 @@ class _OrbitRibbonPainter extends CustomPainter {
               Paint()..color = Colors.white.withValues(alpha: 0.75));
         }
       }
-      // 星屑粒子：每条轨道 8 颗，前后由 sin(a) 决定归属层
+      // 星屑粒子：每条轨道 8 颗，前后由 sin(a) 决定归属层。
+      // 复测 #2：体感对齐星球粒子（_PlanetPainter）——白/青/紫混色、
+      // 近端大而亮 + 柔光晕、远端小而淡，深浅由 sin 深度决定。
       for (var p = 0; p < 8; p++) {
         final a = (t * tau * speed + p * tau / 8 + i * 1.7) % tau;
         final sinA = math.sin(a);
@@ -329,12 +347,29 @@ class _OrbitRibbonPainter extends CustomPainter {
         final y = sinA * rect.height / 2;
         final depth = sinA.abs();
         final twinkle = 0.55 + 0.45 * math.sin(t * tau * 2 + p * 2.4 + i);
-        final alpha = (isFar ? 0.16 + 0.3 * depth : 0.35 + 0.6 * depth) * twinkle;
-        final radius = (isFar ? 0.9 : 1.3) + depth * 1.5;
+        final color = switch (p % 3) {
+          0 => Colors.white,
+          1 => Tech.cyan,
+          _ => const Color(0xFF8B7CFF),
+        };
+        final radius = (isFar ? 1.0 : 1.6) + depth * 1.8;
+        final alpha = ((isFar ? 0.30 : 0.62) + depth * 0.33) * twinkle;
+        final pos = Offset(x, y);
+        if (!isFar) {
+          // 近端柔光晕（粒子可感知的关键）
+          canvas.drawCircle(
+              pos,
+              radius * 2.6,
+              Paint()
+                ..shader = RadialGradient(colors: [
+                  color.withValues(alpha: 0.30 * twinkle),
+                  color.withValues(alpha: 0),
+                ]).createShader(Rect.fromCircle(center: pos, radius: radius * 2.6)));
+        }
         canvas.drawCircle(
-            Offset(x, y),
+            pos,
             radius,
-            Paint()..color = (p.isEven ? Tech.cyan : const Color(0xFF8B7CFF)).withValues(alpha: alpha));
+            Paint()..color = color.withValues(alpha: alpha.clamp(0.0, 1.0)));
       }
       canvas.restore();
     }
@@ -374,7 +409,10 @@ class _OrbCarousel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final n = PlatformSkin.all.length;
-    return PageView.builder(
+    return SwipeStreakScope(
+      color: PlatformSkin.all[index.clamp(0, n - 1)].accent,
+      axis: Axis.horizontal,
+      child: PageView.builder(
       controller: controller,
       itemCount: n * _loops,
       physics: const BouncingScrollPhysics(
@@ -416,6 +454,7 @@ class _OrbCarousel extends StatelessWidget {
           ),
         );
       },
+      ),
     );
   }
 }
@@ -440,6 +479,11 @@ class _PlatformOrb extends StatefulWidget {
 class _PlatformOrbState extends State<_PlatformOrb> with SingleTickerProviderStateMixin {
   late final AnimationController _c =
       AnimationController(vsync: this, duration: const Duration(seconds: 5))..repeat();
+
+  /// 复测 #1：主页 Q 版吉祥物**统一尺寸旋钮**——三颗星球上的小人大小完全
+  /// 一致（不随星球居中/侧位的缩放变化），且比星球小一圈（星球中位 208 /
+  /// 侧位 176，小人固定 148）。要调主页小人大小，只改这一个数。
+  static const homeMascotSize = 148.0;
 
   @override
   void dispose() {
@@ -529,7 +573,8 @@ class _PlatformOrbState extends State<_PlatformOrb> with SingleTickerProviderSta
                               ),
                               MascotMedia(
                                 mascot: _mascot,
-                                size: d * 0.72,
+                                // 复测 #1：统一尺寸（不随星球 d 缩放），比星球小一圈
+                                size: homeMascotSize,
                                 circle: false,
                                 // 复测 #9：吉祥物热区 → 跳转对应平台
                                 onNavigate: widget.onTap,
@@ -721,7 +766,7 @@ class _PlanetPainter extends CustomPainter {
     required this.skin,
     required this.diameter,
     required this.farSide,
-    required Listenable repaint,
+    required Listenable? repaint,
   }) : super(repaint: repaint);
 
   final double t;
@@ -738,20 +783,41 @@ class _PlanetPainter extends CustomPainter {
         center: c, width: size.width * 0.94, height: size.width * 0.30);
 
     if (farSide) {
-      // ── 星球本体 ──
+      // ── 星球本体（复测 #3：立体感重做——投影/四段径向/高光/晨昏线/边缘光）──
+      // 投影：星球右下方的暗色柔影（球体悬浮感的来源）
+      canvas.drawCircle(
+          Offset(c.dx + orbR * 0.16, c.dy + orbR * 0.22),
+          orbR * 1.0,
+          Paint()
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 10)
+            ..color = Colors.black.withValues(alpha: 0.38));
+      // 大气背光晕：星球外围一圈主色光雾（发光天体的「辉光」）
+      canvas.drawCircle(
+          c,
+          orbR * 1.22,
+          Paint()
+            ..shader = RadialGradient(colors: [
+              skin.glow.withValues(alpha: 0.14),
+              skin.glow.withValues(alpha: 0.05),
+              skin.glow.withValues(alpha: 0),
+            ], stops: const [0.62, 0.8, 1]).createShader(
+                  Rect.fromCircle(center: c, radius: orbR * 1.22),
+                ));
+      // 基底：四段径向渐变（核心亮 → 中间调 → 暗缘，光源自左上）
       canvas.drawCircle(
           c,
           orbR,
           Paint()
             ..shader = RadialGradient(
               center: const Alignment(-0.38, -0.42),
-              radius: 1.05,
+              radius: 1.35,
               colors: [
-                Color.lerp(skin.primary, Colors.white, 0.5)!,
+                Color.lerp(skin.primary, Colors.white, 0.62)!,
+                Color.lerp(skin.primary, Colors.white, 0.18)!,
                 skin.primary,
-                Color.lerp(skin.primary, Colors.black, 0.62)!,
+                Color.lerp(skin.primary, Colors.black, 0.66)!,
               ],
-              stops: const [0, 0.42, 1],
+              stops: const [0, 0.28, 0.58, 1],
             ).createShader(Rect.fromCircle(center: c, radius: orbR)));
       // 自转表面斑块（沿纬度横移，裁剪在球内）
       canvas.save();
@@ -768,37 +834,64 @@ class _PlanetPainter extends CustomPainter {
             Rect.fromCenter(center: Offset(cx, y), width: rx * 2, height: ry * 2),
             Paint()..color = shade.withValues(alpha: 0.20));
       }
-      // 晨昏线阴影（右侧月牙暗面）
+      // 晨昏线阴影（右侧月牙暗面，柔化边缘 + 加深）
       canvas.drawCircle(
           Offset(c.dx + orbR * 0.52, c.dy - orbR * 0.1),
           orbR * 0.92,
           Paint()
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3)
             ..shader = RadialGradient(
               center: const Alignment(-0.6, 0),
               radius: 1.1,
               colors: [
                 Colors.black.withValues(alpha: 0),
-                Colors.black.withValues(alpha: 0.42),
+                Colors.black.withValues(alpha: 0.52),
               ],
-              stops: const [0.55, 1],
+              stops: const [0.5, 1],
             ).createShader(Rect.fromCircle(center: c, radius: orbR)));
+      // 镜面高光：光源处的亮斑（玻璃珠质感的关键一层）
+      canvas.drawCircle(
+          Offset(c.dx - orbR * 0.38, c.dy - orbR * 0.42),
+          orbR * 0.30,
+          Paint()
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5)
+            ..shader = RadialGradient(colors: [
+              Colors.white.withValues(alpha: 0.55),
+              Colors.white.withValues(alpha: 0),
+            ]).createShader(Rect.fromCircle(
+                center: Offset(c.dx - orbR * 0.38, c.dy - orbR * 0.42),
+                radius: orbR * 0.30)));
       canvas.restore();
-      // 大气边缘光
+      // 大气边缘光（双层）：受光侧亮青弧 + 全周细描边
+      final litAngle = -2.356; // 光源方向（左上 ≈ -135°）
+      final rimRect = Rect.fromCircle(center: c, radius: orbR + 1.2);
       canvas.drawCircle(
           c,
-          orbR + 1.4,
+          orbR + 1.2,
           Paint()
             ..style = PaintingStyle.stroke
-            ..strokeWidth = 2
-            ..color = skin.accent.withValues(alpha: 0.30));
+            ..strokeWidth = 2.4
+            ..shader = SweepGradient(
+              startAngle: litAngle,
+              endAngle: litAngle + math.pi * 2,
+              transform: const GradientRotation(0),
+              colors: [
+                Colors.white.withValues(alpha: 0.65),
+                skin.accent.withValues(alpha: 0.30),
+                skin.accent.withValues(alpha: 0.05),
+                skin.accent.withValues(alpha: 0.28),
+                Colors.white.withValues(alpha: 0.65),
+              ],
+              stops: const [0, 0.22, 0.5, 0.78, 1],
+            ).createShader(rimRect));
       canvas.drawCircle(
           c,
-          orbR + 7,
+          orbR + 6.5,
           Paint()
             ..style = PaintingStyle.stroke
             ..strokeWidth = 4
             ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6)
-            ..color = skin.glow.withValues(alpha: 0.18));
+            ..color = skin.glow.withValues(alpha: 0.26));
       // 星环远半 + 环上卫星（远端引导点）
       _drawRing(canvas, ringRect, full: true);
     } else {
