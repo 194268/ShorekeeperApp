@@ -78,7 +78,10 @@ class _AgShellState extends State<AgShell> {
     const skin = PlatformSkin.ag;
     return TechBackground(
       skin: skin,
-      intensity: 0.62,
+      // 复测 #3：星空细节层（星云/星点/流光/流星）此前 0.62 太淡，真机上
+      // 看起来「像没做」——细节层本身已挂载（_PlatformDetailPainter 走
+      // PlatformId.ag 分支），是强度问题。提到 0.9。
+      intensity: 0.9,
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: PreferredSize(

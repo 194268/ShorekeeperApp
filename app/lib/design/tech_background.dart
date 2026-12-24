@@ -378,40 +378,55 @@ class _PlatformDetailPainter extends CustomPainter {
     }
   }
 
-  // ── DSH：十六进制数据流（竖列下落）──
+  // ── DSH：十六进制数据流（竖列下落）── 复测 #3：列数 6→8、亮度提升、
+  // 加第二层细字号的「远景流」（双层视差感）。
   void _paintDataStream(Canvas canvas, double w, double h, double k) {
     const glyphs = '0123456789ABCDEF';
-    const cols = 6;
+    // 近景主列（大字号、亮）
+    const cols = 8;
     for (var c = 0; c < cols; c++) {
-      final x = w * (0.09 + c * 0.16) + math.sin(t * 0.3 + c * 1.9) * 6;
+      final x = w * (0.055 + c * 0.122) + math.sin(t * 0.3 + c * 1.9) * 6;
       final speed = 0.045 + (c % 3) * 0.016;
       final head = ((t * speed + c * 0.41) % 1.4) - 0.2; // 列头归一位置
-      final n = 6; // 每列字数
+      const n = 7; // 每列字数
       for (var i = 0; i < n; i++) {
         final u = head - i * 0.045;
         if (u < -0.05 || u > 1.05) continue;
         final y = h * u;
         final fade = (1 - i / n).clamp(0.0, 1.0);
         final ch = glyphs[(c * 7 + i * 3 + ((t * 2).floor() * (c + 1)) ~/ 2) % 16];
-        final alpha = 0.30 * fade * k;
-        _glyph(ch, 11, Tech.cyan.withValues(alpha: alpha))
+        final alpha = 0.44 * fade * k;
+        _glyph(ch, 12, Tech.cyan.withValues(alpha: alpha))
             .paint(canvas, Offset(x, y));
       }
       // 列头亮块
       if (head > 0 && head < 1) {
         canvas.drawRect(
-            Rect.fromLTWH(x - 1, h * head - 3, 10, 3),
-            Paint()..color = Colors.white.withValues(alpha: 0.55 * k));
+            Rect.fromLTWH(x - 1, h * head - 3, 11, 3),
+            Paint()..color = Colors.white.withValues(alpha: 0.7 * k));
+      }
+    }
+    // 远景细列（小字号、慢速、更淡 → 双层纵深）
+    for (var c = 0; c < 6; c++) {
+      final x = w * (0.12 + c * 0.15) + math.sin(t * 0.2 + c * 2.6) * 10;
+      final head = ((t * (0.03 + c * 0.008) + c * 0.63) % 1.3) - 0.15;
+      for (var i = 0; i < 5; i++) {
+        final u = head - i * 0.05;
+        if (u < -0.05 || u > 1.05) continue;
+        final ch = glyphs[(c * 5 + i * 7 + ((t * 1.3).floor() * 3) ~/ 2) % 16];
+        _glyph(ch, 8, Tech.cyan.withValues(alpha: 0.20 * (1 - i / 5) * k))
+            .paint(canvas, Offset(x, h * u));
       }
     }
   }
 
-  // ── ZCode：墨轨笔触 + 代码字符流 ──
+  // ── ZCode：墨轨笔触 + 代码字符流 ── 复测 #3：墨轨 4→6 条更宽更可见，
+  // 字符流 10→16 枚、亮度 0.16→0.26，加一条横向扫描亮线（打字机滚轴）。
   void _paintInkTracks(Canvas canvas, double w, double h, double k) {
     // 墨轨：宽幅竖向淡墨笔触（灰阶，缓慢漂移）
-    for (var i = 0; i < 4; i++) {
-      final x = w * (0.14 + i * 0.24) + math.sin(t * 0.12 + i * 2.3) * 14;
-      final sway = math.sin(t * 0.2 + i * 1.4) * 10;
+    for (var i = 0; i < 6; i++) {
+      final x = w * (0.08 + i * 0.17) + math.sin(t * 0.12 + i * 2.3) * 14;
+      final sway = math.sin(t * 0.2 + i * 1.4) * 12;
       final path = Path()
         ..moveTo(x, -20);
       for (var s = 0; s <= 8; s++) {
@@ -423,53 +438,91 @@ class _PlatformDetailPainter extends CustomPainter {
           path,
           Paint()
             ..style = PaintingStyle.stroke
-            ..strokeWidth = 14 - i * 2
-            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9)
-            ..color = Colors.white.withValues(alpha: (0.035 + 0.012 * i) * k));
+            ..strokeWidth = 18 - i * 2
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 11)
+            ..color = Colors.white.withValues(alpha: (0.05 + 0.015 * i) * k));
     }
     // 代码字符流：缓慢上浮的代码符号
-    const tokens = ['{', '}', ';', '=>', '()', 'null', 'if', '::', '<>', 'async'];
+    const tokens = ['{', '}', ';', '=>', '()', 'null', 'if', '::', '<>', 'async', 'fn', '=>', '[]', 'await', 'class', 'true'];
     for (var i = 0; i < tokens.length; i++) {
       final speed = 0.012 + (i % 4) * 0.004;
       final p = (t * speed + i * 0.37) % 1.15;
-      final x = w * (((i * 0.211 + 0.07) % 1.0)) + math.sin(t * 0.3 + i * 2.2) * 10;
+      final x = w * (((i * 0.157 + 0.05) % 1.0)) + math.sin(t * 0.3 + i * 2.2) * 10;
       final y = h * (1.1 - p);
-      final a = math.sin((p / 1.15) * math.pi) * 0.16 * k;
+      final a = math.sin((p / 1.15) * math.pi) * 0.26 * k;
       _glyph(tokens[i], 12, Colors.white.withValues(alpha: a))
           .paint(canvas, Offset(x, y));
     }
+    // 打字机滚轴：一条缓慢横移的亮线（终端正在书写的隐喻）
+    final scanY = h * 0.32 + math.sin(t * 0.15) * h * 0.04;
+    final sx = (math.sin(t * 0.09) * 0.5 + 0.5) * (w - 160);
+    canvas.drawLine(
+        Offset(sx, scanY),
+        Offset(sx + 130, scanY),
+        Paint()
+          ..strokeWidth = 1.1
+          ..shader = LinearGradient(colors: [
+            Colors.white.withValues(alpha: 0),
+            Colors.white.withValues(alpha: 0.30 * k),
+            Colors.white.withValues(alpha: 0),
+          ]).createShader(Rect.fromLTWH(sx, scanY - 1, 130, 2)));
   }
 
-  // ── AG：星云 + 星点 + 流星 ──
+  // ── AG：星云 + 星点 + 流光 + 流星 ── 复测 #3：星云 3→5 团、透明度
+  // 0.10→0.20；星点 34→64 且亮星比例提高；新增两条对流「星云丝带」（流光）；
+  // 流星 1 颗/7s → 2 颗错拍（约 3.5s 一颗）。
   void _paintNebula(Canvas canvas, double w, double h, double k) {
     // 星云团（紫蓝大团雾）
-    for (var i = 0; i < 3; i++) {
-      final cx = w * (0.22 + 0.3 * i) + math.sin(t * 0.05 + i * 2.0) * 24;
-      final cy = h * (0.24 + 0.26 * ((i * 1.7) % 1.0)) +
-          math.cos(t * 0.07 + i) * 16;
-      final r = w * (0.30 + 0.08 * i);
+    const nebColors = [Color(0xFF8B7CFF), Color(0xFF5A6DFF), Color(0xFFB48BFF)];
+    for (var i = 0; i < 5; i++) {
+      final cx = w * (0.16 + 0.17 * i) + math.sin(t * 0.05 + i * 2.0) * 26;
+      final cy = h * (0.20 + 0.17 * ((i * 1.7) % 1.0)) +
+          math.cos(t * 0.07 + i) * 18;
+      final r = w * (0.24 + 0.07 * (i % 3));
       canvas.drawCircle(
           Offset(cx, cy),
           r,
           Paint()
-            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 26)
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 30)
             ..shader = RadialGradient(colors: [
-              (i.isEven ? const Color(0xFF8B7CFF) : const Color(0xFF5A6DFF))
-                  .withValues(alpha: 0.10 * k),
-              (i.isEven ? const Color(0xFF8B7CFF) : const Color(0xFF5A6DFF))
-                  .withValues(alpha: 0),
+              nebColors[i % 3].withValues(alpha: 0.20 * k),
+              nebColors[i % 3].withValues(alpha: 0),
             ]).createShader(Rect.fromCircle(center: Offset(cx, cy), radius: r)));
     }
-    // 星点（四芒闪烁）
-    for (var i = 0; i < 34; i++) {
+    // 星云丝带（对流光带：两条相位错开的斜向光弧，缓慢漂移）
+    for (var i = 0; i < 2; i++) {
+      final baseY = h * (0.38 + i * 0.30);
+      final amp = h * 0.05;
+      final path = Path();
+      Offset at(double u) => Offset(u * w,
+          baseY + math.sin(u * 3.1 * math.pi + t * (0.35 + i * 0.2) + i * 2.2) * amp);
+      path.moveTo(at(0).dx, at(0).dy);
+      for (var s = 1; s <= 40; s++) {
+        final p = at(s / 40);
+        path.lineTo(p.dx, p.dy);
+      }
+      canvas.drawPath(
+          path,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 16 - i * 6
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 14)
+            ..shader = LinearGradient(colors: [
+              nebColors[i].withValues(alpha: 0),
+              nebColors[i + 1].withValues(alpha: 0.16 * k),
+              nebColors[i].withValues(alpha: 0),
+            ]).createShader(Rect.fromLTWH(0, baseY - amp * 3, w, amp * 6)));
+    }
+    // 星点（四芒闪烁）：远层小星 + 近层亮星
+    for (var i = 0; i < 64; i++) {
       final sx = w * ((i * 0.6180339887) % 1.0);
       final sy = h * ((i * 0.3819660113) % 1.0);
       final tw = math.sin(t * (1.1 + (i % 5) * 0.35) + i * 2.1);
-      final a = (0.16 + 0.5 * (tw * 0.5 + 0.5)) * k;
-      final r = 0.8 + (i % 3) * 0.6;
+      final a = (0.22 + 0.62 * (tw * 0.5 + 0.5)) * k * (i.isEven ? 1.0 : 0.6);
+      final r = i.isEven ? (0.9 + (i % 3) * 0.7) : 0.6;
       canvas.drawCircle(Offset(sx, sy), r,
           Paint()..color = Colors.white.withValues(alpha: a));
-      if (tw > 0.82) {
+      if (tw > 0.78) {
         // 亮星四芒
         canvas.drawLine(
             Offset(sx - r * 4, sy), Offset(sx + r * 4, sy),
@@ -479,23 +532,23 @@ class _PlatformDetailPainter extends CustomPainter {
             Paint()..color = Colors.white.withValues(alpha: a * 0.7));
       }
     }
-    // 流星（每 ~7s 一颗，斜划）
-    final period = 7.0;
-    final u = (t % period) / period;
-    if (u < 0.18) {
-      final p = u / 0.18;
-      final mx = w * (0.15 + 0.7 * p);
-      final my = h * (0.10 + 0.32 * p);
-      final tail = Offset(-w * 0.08, -h * 0.05);
+    // 流星（两颗错拍：周期 7s，第二颗相位 +3.5s）
+    for (var m = 0; m < 2; m++) {
+      final u = ((t + m * 3.5) % 7.0) / 7.0;
+      if (u >= 0.16) continue;
+      final p = u / 0.16;
+      final mx = w * (0.12 + 0.76 * p);
+      final my = h * (0.08 + 0.34 * p) + m * h * 0.16;
+      final tail = Offset(-w * 0.09, -h * 0.055);
       canvas.drawLine(
           Offset(mx, my),
           Offset(mx + tail.dx, my + tail.dy),
           Paint()
-            ..strokeWidth = 1.6
+            ..strokeWidth = 1.7
             ..strokeCap = StrokeCap.round
             ..shader = LinearGradient(colors: [
-              Colors.white.withValues(alpha: 0.85 * k * math.sin(p * math.pi)),
-              Colors.white.withValues(alpha: 0),
+              Colors.white.withValues(alpha: 0.9 * k * math.sin(p * math.pi)),
+              nebColors[m].withValues(alpha: 0),
             ]).createShader(Rect.fromPoints(Offset(mx, my), Offset(mx + tail.dx, my + tail.dy))));
     }
   }

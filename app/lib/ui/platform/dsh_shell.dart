@@ -67,7 +67,8 @@ class _DshShellState extends State<DshShell> {
     final skin = PlatformSkin.dsh;
     return TechBackground(
       skin: skin,
-      intensity: 0.5,
+      // 复测 #3：数据流细节层（8 主列 + 6 远景细列）提强度 0.5→0.62。
+      intensity: 0.62,
       child: Scaffold(
         key: _scaffold,
         backgroundColor: Colors.transparent,
@@ -1891,6 +1892,10 @@ class _InputBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 复测 #6：输入框重排——调模型/上传/插话三个次级按钮竖排在左侧一列，
+    // 输入框最小高度与按钮列对齐（84），不再「输入框单独高出去一截」；
+    // 发送/打断仍是唯一主操作，右侧 44 圆钮垂直居中。
+    const barH = 84.0;
     return SafeArea(
       top: false,
       child: Padding(
@@ -1907,49 +1912,40 @@ class _InputBar extends StatelessWidget {
                 ),
               ),
             Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                // 模型切换
-                Tooltip(
-                  message: '模型 / 预设',
-                  child: BouncyPress(
-                    scale: 0.9,
-                    onTap: onModel,
-                    child: Container(
-                      width: 38,
-                      height: 42,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(13),
-                        color: Colors.white.withValues(alpha: 0.05),
-                        border: Border.all(color: Colors.white.withValues(alpha: 0.12), width: 0.7),
+                // 竖排按钮列：模型 / 上传 / 插话
+                SizedBox(
+                  width: 36,
+                  height: barH,
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      _sideBtn(
+                        tip: '模型 / 预设',
+                        icon: Icons.tune_rounded,
+                        iconColor: skin.accent,
+                        onTap: onModel,
                       ),
-                      child: Icon(Icons.tune_rounded, size: 18, color: skin.accent),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Tooltip(
-                  message: '上传附件',
-                  child: BouncyPress(
-                    scale: 0.9,
-                    onTap: onUpload,
-                    child: Container(
-                      width: 38,
-                      height: 42,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(13),
-                        color: Colors.white.withValues(alpha: 0.05),
-                        border: Border.all(color: Colors.white.withValues(alpha: 0.12), width: 0.7),
+                      _sideBtn(
+                        tip: '上传附件',
+                        icon: Icons.attach_file_rounded,
+                        onTap: onUpload,
                       ),
-                      child: Icon(Icons.attach_file_rounded, size: 18, color: Tech.inkDim),
-                    ),
+                      _sideBtn(
+                        tip: steer ? '插话模式：开（点此关闭）' : '插话模式：关（点此开启）',
+                        icon: Icons.bolt_rounded,
+                        active: steer,
+                        activeColor: skin.accent,
+                        onTap: onSteerToggle,
+                      ),
+                    ],
                   ),
                 ),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Container(
+                    constraints: const BoxConstraints(minHeight: barH),
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(18),
                       border: Border.all(
@@ -1958,7 +1954,9 @@ class _InputBar extends StatelessWidget {
                       ),
                       color: Colors.white.withValues(alpha: 0.05),
                     ),
+                    padding: const EdgeInsets.symmetric(vertical: 8),
                     child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         Expanded(
                           child: TextField(
@@ -1973,6 +1971,7 @@ class _InputBar extends StatelessWidget {
                               enabledBorder: InputBorder.none,
                               focusedBorder: InputBorder.none,
                               filled: false,
+                              isDense: true,
                               contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
                             ),
                           ),
@@ -1993,28 +1992,6 @@ class _InputBar extends StatelessWidget {
                           ),
                         ),
                       ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                // 插话开关（长按发送=插话的替代：显式 toggle 更明确）
-                Tooltip(
-                  message: steer ? '插话模式：开（点此关闭）' : '插话模式：关（点此开启）',
-                  child: BouncyPress(
-                    scale: 0.9,
-                    onTap: onSteerToggle,
-                    child: Container(
-                      width: 38,
-                      height: 42,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(13),
-                        color: steer ? skin.accent.withValues(alpha: 0.2) : Colors.white.withValues(alpha: 0.05),
-                        border: Border.all(
-                            color: steer ? skin.accent.withValues(alpha: 0.8) : Colors.white.withValues(alpha: 0.12),
-                            width: 0.8),
-                      ),
-                      child: Icon(Icons.bolt_rounded, size: 18, color: steer ? skin.accent : Tech.inkDim),
                     ),
                   ),
                 ),
@@ -2059,6 +2036,42 @@ class _InputBar extends StatelessWidget {
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  /// 竖排按钮（28 高：图标区紧凑，三枚正好填满 84 列）。
+  Widget _sideBtn({
+    required String tip,
+    required IconData icon,
+    required VoidCallback onTap,
+    Color? iconColor,
+    bool active = false,
+    Color? activeColor,
+  }) {
+    final c = active ? (activeColor ?? Tech.cyan) : (iconColor ?? Tech.inkDim);
+    return Tooltip(
+      message: tip,
+      child: BouncyPress(
+        scale: 0.9,
+        onTap: onTap,
+        child: Container(
+          width: 36,
+          height: 26,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(9),
+            color: active
+                ? (activeColor ?? Tech.cyan).withValues(alpha: 0.2)
+                : Colors.white.withValues(alpha: 0.05),
+            border: Border.all(
+                color: active
+                    ? (activeColor ?? Tech.cyan).withValues(alpha: 0.8)
+                    : Colors.white.withValues(alpha: 0.12),
+                width: 0.8),
+          ),
+          child: Icon(icon, size: 16, color: c),
         ),
       ),
     );

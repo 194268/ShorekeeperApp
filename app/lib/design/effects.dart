@@ -2,7 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter;
 
-import 'package:flutter/gestures.dart' show VelocityTracker;
+import 'package:flutter/gestures.dart' show PointerDeviceKind, VelocityTracker;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/scheduler.dart';
@@ -662,6 +662,258 @@ class _SwipeStreakPainter extends CustomPainter {
   @override
   bool shouldRepaint(_SwipeStreakPainter old) =>
       old.v != v || old.alpha != alpha || old.color != color;
+}
+
+/// 全局滑动反馈（复测 #5）：挂 MaterialApp.builder —— **原生指针级**
+/// （Listener，不进手势竞技场，不被轮播/滚动/Drawer 抢走），任何页面、
+/// 任何手势区域滑动都有可感知反馈，不依赖特定滚动组件：
+/// ① 跟手光轨——指尖拖过留下一串发光粒子（速度越快越长越亮）；
+/// ② 边缘辉光——指尖靠近屏幕四缘时对应边缘点亮（越近越亮，速度加成）；
+/// ③ 触觉——每滑过 ~56px 一次 selectionClick（≥80ms 门限防连震）；
+/// ④ 惯性消散——松手后光轨按松手速度漂移衰减，~0.45s 淡出（惯性回弹的可视化）。
+/// 事件全部透传（translucent + IgnorePointer 画层），零拦截。
+class TouchGlowScope extends StatefulWidget {
+  const TouchGlowScope({super.key, required this.child, this.color});
+
+  final Widget child;
+
+  /// 光轨主色；null = 电青（全局科技蓝点缀色，三平台深底上均可读）。
+  final Color? color;
+
+  @override
+  State<TouchGlowScope> createState() => _TouchGlowScopeState();
+}
+
+class _GlowPoint {
+  _GlowPoint(this.pos, this.speed, this.born);
+  Offset pos; // 惯性漂移时会平移
+  final double speed; // 采样时的瞬时速度（逻辑 px/s）
+  final double born; // Stopwatch 秒
+}
+
+class _GlowTrail {
+  final List<_GlowPoint> points = [];
+  Offset velocity = Offset.zero;
+  Offset lastPos = Offset.zero;
+  Duration lastMoveTime = Duration.zero;
+  double travel = 0; // 累计位移（触觉分节用）
+  bool released = false;
+  double releasedAt = 0;
+}
+
+class _TouchGlowScopeState extends State<TouchGlowScope>
+    with SingleTickerProviderStateMixin {
+  static const _trailLife = 0.45; // 单点寿命（s）
+  static const _hapticEvery = 56.0; // 每滑过多少 px 震一下
+  static const _hapticGap = Duration(milliseconds: 80);
+  static const _maxTrails = 3; // 并发指针上限（多余忽略，成本有界）
+
+  late final Ticker _ticker = createTicker(_tick);
+  final Stopwatch _clock = Stopwatch()..start();
+  final _FrameClock _frame = _FrameClock();
+  final Map<int, _GlowTrail> _trails = {};
+  Duration _lastHapticAt = Duration.zero;
+
+  void _onDown(PointerDownEvent e) {
+    if (e.kind != PointerDeviceKind.touch) return;
+    if (_trails.length >= _maxTrails) return;
+    _trails[e.pointer] = _GlowTrail()
+      ..lastPos = e.localPosition
+      ..lastMoveTime = _clock.elapsed;
+    if (!_ticker.isActive) _ticker.start();
+  }
+
+  void _onMove(PointerMoveEvent e) {
+    final t = _trails[e.pointer];
+    if (t == null || t.released) return;
+    final now = _clock.elapsed;
+    final dt = (now - t.lastMoveTime).inMicroseconds / 1e6;
+    if (dt <= 0) return;
+    final d = e.localPosition - t.lastPos;
+    final dist = d.distance;
+    if (dist < 0.5) return;
+    final inst = dist / dt;
+    final instV = d / dt; // 速度向量（px/s）
+    final mag = instV.distance;
+    t.velocity = t.velocity * 0.6 +
+        (mag > 6000 ? instV * (6000 / mag) : instV) * 0.4;
+    t.travel += dist;
+    // 触觉：按累计距离分节，带时间门限
+    if (t.travel >= _hapticEvery && now - _lastHapticAt >= _hapticGap) {
+      t.travel = 0;
+      _lastHapticAt = now;
+      HapticFeedback.selectionClick();
+    }
+    // 采样：间距 ≥6px 才记点（trail 上限 28，丢最老）
+    final last = t.points.isEmpty ? null : t.points.last;
+    if (last == null || (last.pos - e.localPosition).distance >= 6) {
+      t.points.add(_GlowPoint(e.localPosition, inst, now.inMicroseconds / 1e6));
+      if (t.points.length > 28) t.points.removeAt(0);
+    }
+    t.lastPos = e.localPosition;
+    t.lastMoveTime = now;
+  }
+
+  void _onUp(PointerEvent e) {
+    final t = _trails[e.pointer];
+    if (t == null) return;
+    if (e is PointerUpEvent) {
+      t
+        ..released = true
+        ..releasedAt = _clock.elapsedMicroseconds / 1e6;
+    } else {
+      _trails.remove(e.pointer); // cancel：直接消失
+    }
+  }
+
+  void _tick(Duration elapsed) {
+    final now = _clock.elapsedMicroseconds / 1e6;
+    final dt = 1 / 60.0; // 粗粒度即可：只用于惯性漂移积分
+    // 惯性漂移 + 寿命淘汰
+    for (final t in _trails.values) {
+      final shift = t.released ? t.velocity * dt * 0.35 : Offset.zero;
+      if (t.released) t.velocity *= 0.90;
+      for (final p in t.points) {
+        if (shift.distance > 0.05) {
+          p.pos = p.pos + shift;
+        }
+      }
+      t.points.removeWhere((p) => now - p.born > _trailLife);
+    }
+    _trails.removeWhere((_, t) => t.released && now - t.releasedAt > _trailLife + 0.1);
+    final visible = _trails.values.any((t) => t.points.isNotEmpty);
+    if (!visible) {
+      _ticker.stop();
+      return;
+    }
+    setState(() {});
+    _frame.tick();
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    _frame.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: _onDown,
+      onPointerMove: _onMove,
+      onPointerUp: _onUp,
+      onPointerCancel: _onUp,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          widget.child,
+          Positioned.fill(
+            child: IgnorePointer(
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  painter: _TouchGlowPainter(
+                    trails: _trails,
+                    color: widget.color ?? Tech.cyan,
+                    clock: _clock,
+                    repaint: _trails.isNotEmpty ? _frame : null,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 光轨 painter：拖动期间跟手发光粒子 + 四缘接近辉光；松手后整体随惯性
+/// 漂移淡出。纯叠加层，不裁剪不遮挡。
+class _TouchGlowPainter extends CustomPainter {
+  _TouchGlowPainter({
+    required this.trails,
+    required this.color,
+    required this.clock,
+    Listenable? repaint,
+  }) : super(repaint: repaint);
+
+  final Map<int, _GlowTrail> trails;
+  final Color color;
+  final Stopwatch clock;
+
+  static const _life = 0.45;
+  static const _edgeBand = 44.0; // 边缘辉光感应带宽
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (trails.isEmpty || size.isEmpty) return;
+    final now = clock.elapsedMicroseconds / 1e6;
+    // ── 跟手光轨 ──
+    for (final t in trails.values) {
+      for (final p in t.points) {
+        final age = (now - p.born) / _life;
+        if (age >= 1) continue;
+        final fade = 1 - age;
+        final speedN = (p.speed / 1400).clamp(0.0, 1.0); // 速度归一
+        final a = (0.20 + 0.60 * speedN) * fade;
+        final r = 7 + 13 * speedN;
+        final pos = p.pos;
+        // 光晕
+        canvas.drawCircle(
+            pos,
+            r,
+            Paint()
+              ..shader = RadialGradient(colors: [
+                color.withValues(alpha: a * 0.55),
+                color.withValues(alpha: 0),
+              ]).createShader(Rect.fromCircle(center: pos, radius: r)));
+        // 核心亮点
+        canvas.drawCircle(
+            pos,
+            1.4 + 1.8 * speedN,
+            Paint()..color = Colors.white.withValues(alpha: a));
+      }
+    }
+    // ── 边缘辉光：取最新指针位置，靠近哪一缘亮哪一缘 ──
+    _GlowPoint? tip;
+    for (final t in trails.values) {
+      if (t.points.isEmpty) continue;
+      final last = t.points.last;
+      if (tip == null || last.born > tip.born) tip = last;
+    }
+    if (tip != null) {
+      final speedN = (tip.speed / 1400).clamp(0.0, 1.0);
+      void glow(bool leading, Alignment gBegin, Alignment gEnd, Rect rect) {
+        if (!leading) return;
+        canvas.drawRect(
+            rect,
+            Paint()
+              ..shader = LinearGradient(
+                begin: gBegin,
+                end: gEnd,
+                colors: [
+                  color.withValues(alpha: 0.30 * speedN),
+                  color.withValues(alpha: 0),
+                ],
+              ).createShader(rect));
+      }
+
+      final p = tip.pos;
+      glow(p.dx < _edgeBand, Alignment.centerLeft, Alignment.centerRight,
+          Rect.fromLTWH(0, 0, _edgeBand, size.height));
+      glow(p.dx > size.width - _edgeBand, Alignment.centerRight,
+          Alignment.centerLeft, Rect.fromLTWH(size.width - _edgeBand, 0, _edgeBand, size.height));
+      glow(p.dy < _edgeBand, Alignment.topCenter, Alignment.bottomCenter,
+          Rect.fromLTWH(0, 0, size.width, _edgeBand));
+      glow(p.dy > size.height - _edgeBand, Alignment.bottomCenter,
+          Alignment.topCenter, Rect.fromLTWH(0, size.height - _edgeBand, size.width, _edgeBand));
+    }
+  }
+
+  @override
+  bool shouldRepaint(_TouchGlowPainter old) => true;
 }
 
 /// 左缘滑动返回（iOS 同款）：从屏幕左缘 56px 内横向拖动 → 页面跟手位移 +

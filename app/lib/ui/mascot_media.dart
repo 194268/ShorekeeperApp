@@ -14,6 +14,15 @@ import 'mascots.dart';
 /// - [onNavigate] 提供时（复测 #9）：点击=跳转对应平台（热区交给外层），
 ///   内部不再抢点击；未提供时维持「点一下切回应帧」的互动。
 ///
+/// 复测 #1/#2（本轮）：**统一视觉尺寸**。素材原始画幅不一致（DSH 竖幅
+/// 222×272，ZCode/AG 16:9 横幅，dsh_06 吹风扇也是横幅），旧实现轮播帧走
+/// `BoxFit.contain`（横幅按宽度适配 → 人物只占方框一半高）而点击回应帧走
+/// `BoxFit.cover`（撑满）→ 「点一下变大、再点变小、变大后只有一张 gif、
+/// 轮播到吹风扇变小」。现在所有帧统一走「contain + 逐素材 zoom」管线：
+/// zoom 按实测人物包围盒标定（帧中点取样、四角背景色阈值分割），使每个
+/// 素材的人物高度都 ≈ DSH 竖幅基准（0.95×框高）——轮播切换与点击切换
+/// 都不再改变人物大小。
+///
 /// 素材清单：assets/mascots/*.gif（见 [_sets]）。
 class MascotMedia extends StatefulWidget {
   const MascotMedia({
@@ -41,29 +50,44 @@ class MascotMedia extends StatefulWidget {
   State<MascotMedia> createState() => _MascotMediaState();
 }
 
+/// 单个素材的取景配置。
+///
+/// [zoom] = contain 之后的额外放大倍数。标定方法：抽 6 帧取人物包围盒
+/// （四角背景色 + 阈值分割），令 人物高度×contain缩放×zoom ≈ 0.95×框高
+/// （DSH 竖幅基准实测 0.95~0.99）。所有素材人物中心都在 (0.50, 0.47~0.51)
+/// → 居中缩放即可，无需偏移。
+class _Gif {
+  const _Gif(this.path, {this.zoom = 1.0});
+  final String path;
+  final double zoom;
+}
+
+/// 横幅 16:9 素材的 contain 缩放（高度只有框高 0.5625），按各素材实测
+/// 人物占帧高度换算：AG 0.84→zoom 1.95；ZCode 0.88→zoom 1.92；
+/// dsh_06 吹风扇 0.78→zoom 2.15。
 class _MascotMediaState extends State<MascotMedia> {
-  static const _sets = <Mascot, List<String>>{
+  static const _sets = <Mascot, List<_Gif>>{
     Mascot.whale: [
-      'assets/mascots/dsh_01.gif', // 偷吃零食被抓住
-      'assets/mascots/dsh_02.gif', // 写代码
-      'assets/mascots/dsh_03.gif', // 可爱宅舞
-      'assets/mascots/dsh_04.gif', // 打瞌睡被惊醒
-      'assets/mascots/dsh_05.gif', // 得意炫耀转圈
-      'assets/mascots/dsh_06.gif', // 风扇前啊啊叫
+      _Gif('assets/mascots/dsh_01.gif'), // 偷吃零食被抓住（竖幅）
+      _Gif('assets/mascots/dsh_02.gif'), // 写代码（竖幅）
+      _Gif('assets/mascots/dsh_03.gif'), // 可爱宅舞（竖幅）
+      _Gif('assets/mascots/dsh_04.gif'), // 打瞌睡被惊醒（竖幅）
+      _Gif('assets/mascots/dsh_05.gif'), // 得意炫耀转圈（竖幅）
+      _Gif('assets/mascots/dsh_06.gif', zoom: 2.15), // 风扇前啊啊叫（横幅）
     ],
     Mascot.hachimi: [
-      'assets/mascots/ag_01.gif', // 待机呼吸休闲
-      'assets/mascots/ag_02.gif', // 哈欠连天
-      'assets/mascots/ag_03.gif', // 可爱宅舞
-      'assets/mascots/ag_04.gif', // 余额-分文不剩
-      'assets/mascots/ag_05.gif', // 点击回应-元气挥手
+      _Gif('assets/mascots/ag_01.gif', zoom: 1.95), // 待机呼吸休闲
+      _Gif('assets/mascots/ag_02.gif', zoom: 1.95), // 哈欠连天
+      _Gif('assets/mascots/ag_03.gif', zoom: 1.95), // 可爱宅舞
+      _Gif('assets/mascots/ag_04.gif', zoom: 1.95), // 余额-分文不剩
+      _Gif('assets/mascots/ag_05.gif', zoom: 1.95), // 点击回应-元气挥手
     ],
     Mascot.catfox: [
-      'assets/mascots/zcode_01.gif', // 吃白饭
-      'assets/mascots/zcode_02.gif', // 被吓一跳
-      'assets/mascots/zcode_03.gif', // 被鼠标拖拽悬空反馈
-      'assets/mascots/zcode_04.gif', // 超大伸懒腰
-      'assets/mascots/zcode_05.gif', // 点击回应-害羞惊讶
+      _Gif('assets/mascots/zcode_01.gif', zoom: 1.92), // 吃白饭
+      _Gif('assets/mascots/zcode_02.gif', zoom: 1.92), // 被吓一跳
+      _Gif('assets/mascots/zcode_03.gif', zoom: 1.92), // 被鼠标拖拽悬空反馈
+      _Gif('assets/mascots/zcode_04.gif', zoom: 1.92), // 超大伸懒腰
+      _Gif('assets/mascots/zcode_05.gif', zoom: 1.92), // 点击回应-害羞惊讶
     ],
   };
 
@@ -74,7 +98,7 @@ class _MascotMediaState extends State<MascotMedia> {
   };
 
   final _rng = math.Random();
-  late final List<String> _bag;
+  late final List<_Gif> _bag;
   int _index = 0;
   DateTime _nextSwitchAt = DateTime.now();
   bool _showingTap = false;
@@ -149,9 +173,9 @@ class _MascotMediaState extends State<MascotMedia> {
   Widget _body(ThemeData theme) {
     // 触点回应帧显示期
     if (_showingTap) {
-      final resp = _tapResponse[widget.mascot];
+      final resp = _gif(_tapResponse[widget.mascot]);
       if (resp != null) {
-        return _fadeWrap(Image.asset(resp, fit: BoxFit.cover, gaplessPlayback: true));
+        return _fadeWrap(_frame(resp));
       }
     }
     if (_bag.isEmpty) return _fallback(theme);
@@ -160,13 +184,45 @@ class _MascotMediaState extends State<MascotMedia> {
       _advance();
       _scheduleNext();
     }
-    // 复测 #8：GIF 原生解码循环播放；headOnly 取上部 → 头部特写
-    return _fadeWrap(Image.asset(
-      _bag[_index],
-      fit: widget.headOnly ? BoxFit.cover : BoxFit.contain,
-      alignment: widget.headOnly ? Alignment.topCenter : Alignment.center,
+    // 复测 #8：GIF 原生解码循环播放；headOnly 取上部 → 头部特写（顶栏头像
+    // 维持 cover 上部取景，不在本轮统一管线内）
+    if (widget.headOnly) {
+      return _fadeWrap(Image.asset(
+        _bag[_index].path,
+        fit: BoxFit.cover,
+        alignment: Alignment.topCenter,
+        gaplessPlayback: true,
+      ));
+    }
+    // 复测 #1/#2：轮播帧与点击回应帧同一条管线（contain + 逐素材 zoom），
+    // 任何切换都不再改变人物视觉大小。
+    return _fadeWrap(_frame(_bag[_index]));
+  }
+
+  _Gif? _gif(String? path) {
+    if (path == null) return null;
+    for (final g in _bag) {
+      if (g.path == path) return g;
+    }
+    return _Gif(path);
+  }
+
+  /// 统一取景管线：contain 放进方框 → 按素材 zoom 放大（paint 期变换），
+  /// 溢出部分由外层 ClipOval/ClipRRect 裁掉。
+  Widget _frame(_Gif gif) {
+    final img = Image.asset(
+      gif.path,
+      fit: BoxFit.contain,
+      alignment: Alignment.center,
       gaplessPlayback: true,
-    ));
+    );
+    if (gif.zoom == 1.0) return img;
+    return ClipRect(
+      child: SizedBox.square(
+        dimension: widget.size,
+        child: Transform.scale(scale: gif.zoom, child: img),
+      ),
+    );
   }
 
   Widget _fadeWrap(Widget child) => TweenAnimationBuilder<double>(

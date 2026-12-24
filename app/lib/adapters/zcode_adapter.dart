@@ -1610,6 +1610,32 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     notifyListeners();
   }
 
+  /// 重命名会话（V4Commands.renameSession；本端行缓存同步改标题并广播
+  /// SessionStateEvent，驱动首页/侧边栏立即刷新）。
+  Future<void> renameSession(String sessionId, String title) async {
+    final t = title.trim();
+    if (t.isEmpty) return;
+    await _command(sessionId, V4Commands.renameSession,
+        V4Commands.renameSessionPayload(t));
+    final row = _sessionRows[sessionId];
+    if (row != null) {
+      _sessionRows[sessionId] = ZcodeSessionRow(
+        sessionId: row.sessionId,
+        title: t,
+        phase: row.phase,
+        lastActivityAt: row.lastActivityAt,
+        lastPreview: row.lastPreview,
+        pinned: row.pinned,
+        archived: row.archived,
+      );
+      _eventsController.add(SessionStateEvent(sessionId,
+          status: _phaseStatus(row.phase),
+          title: t,
+          lastActiveAt: row.lastActivityAt));
+    }
+    notifyListeners();
+  }
+
   /// 发送消息并携带引用上下文（添加上下文的可落地路径：引用已有个消息文本，
   /// §9.3 conversationQuotes：单条 ≤8000 字、总 ≤16000 字）。
   Future<void> sendMessageWithQuotes(

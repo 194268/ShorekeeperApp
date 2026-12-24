@@ -20,7 +20,8 @@ import '../portal_button.dart';
 /// ZCode 平台 Shell —— 「黑猫狐狸娘」GLM 娘的墨黑领域。
 ///
 /// 视觉：墨黑白三色（ZInk 体系），白为光、天蓝作唯一点缀、零彩色污染。
-/// 交互骨架独立于 DSH：会话走顶部横向墨轨（非抽屉），返航走 [PortalButton]。
+/// 交互骨架对齐 DSH（复测 #4）：会话放左侧抽屉（侧边栏只放对话，≡ 开启），
+/// 返航走 [PortalButton]。
 /// 功能参考 zcoderemote（docs/phase0/11）：配对 / JWT 登录 / 设备管理 /
 /// 会话列表 / V4 流式行 / 工具卡 / 审批与提问 / 队列 / 模型与思考等级 /
 /// 子智能体 / 后台任务。
@@ -39,6 +40,7 @@ class ZcodeShell extends StatefulWidget {
 class _ZcodeShellState extends State<ZcodeShell> {
   ZcodeAdapter get zc => widget.controller.zcode;
   StreamSubscription<AgentEvent>? _sub;
+  final _scaffold = GlobalKey<ScaffoldState>();
 
   String? _active; // 当前打开的 V4 会话
 
@@ -73,9 +75,24 @@ class _ZcodeShellState extends State<ZcodeShell> {
   Widget build(BuildContext context) {
     return TechBackground(
       skin: PlatformSkin.zcode,
-      intensity: 0.42,
+      // 复测 #3：墨轨/字符流细节层加强后同步提强度（0.42→0.58）。
+      intensity: 0.58,
       child: Scaffold(
+        key: _scaffold,
         backgroundColor: Colors.transparent,
+        // 复测 #4：会话切换从「顶部墨轨」改为 DSH 同款左侧抽屉（侧边栏只放
+        // 对话）。边缘开拖手势与左缘滑动返回冲突，同 DSH 一律禁用、用 ≡ 开。
+        drawerEnableOpenDragGesture: false,
+        drawer: _ZcodeSidebar(
+          controller: widget.controller,
+          active: _active,
+          onOpen: (id) {
+            setState(() => _active = id);
+            zc.openSession(id);
+          },
+          onNew: () => setState(() => _active = null),
+          onToast: _toast,
+        ),
         appBar: _chrome(),
         body: TechFlowClock(
         child: ValueListenableBuilder(
@@ -114,7 +131,17 @@ class _ZcodeShellState extends State<ZcodeShell> {
             height: 52,
             child: Row(
               children: [
-                const SizedBox(width: 14),
+                const SizedBox(width: 6),
+                // 复测 #4：会话侧边栏入口（DSH 同款 ≡，墨轨已移除）
+                BouncyPress(
+                  scale: 0.9,
+                  onTap: () => _scaffold.currentState?.openDrawer(),
+                  child: const Padding(
+                    padding: EdgeInsets.all(10),
+                    child: Icon(Icons.menu_rounded, color: Colors.white70, size: 22),
+                  ),
+                ),
+                const SizedBox(width: 4),
                 Container(
                   width: 34,
                   height: 34,
@@ -222,7 +249,9 @@ class _LoginViewState extends State<_LoginView> {
               SizedBox(
                 width: 118,
                 height: 118,
-                child: MascotMedia(mascot: Mascot.catfox, size: 118),
+                // 复测 #2：登录档与 DSH 同规格——圆角矩形原画幅（contain+zoom
+                // 统一管线在 MascotMedia 内），不再圆形裁切。
+                child: MascotMedia(mascot: Mascot.catfox, size: 118, circle: false),
               ),
               const SizedBox(height: 8),
               const Center(
@@ -300,7 +329,7 @@ class _LoginViewState extends State<_LoginView> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 工作区视图：墨轨会话条 + 对话流
+// 工作区视图：对话流（会话切换在左侧抽屉 _ZcodeSidebar，复测 #4）
 // ═══════════════════════════════════════════════════════════════════════════
 
 class _WorkspaceView extends StatelessWidget {
@@ -320,143 +349,368 @@ class _WorkspaceView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: controller,
-      builder: (context, _) {
-        final sessions = controller.sessions.where((s) => s.platform == AgentPlatform.zcode).toList();
-        return Column(
-          children: [
-            _SessionRail(
-              sessions: sessions,
-              active: active,
-              zc: zc,
-              onOpen: (s) {
-                setActive(s.sessionId);
-                zc.openSession(s.sessionId);
-              },
-              onNew: () async {
-                // 复测 #0：空对话视图自带输入栏，发送即 createSession。
-                setActive(null);
-              },
-              onDevices: () => _showDevices(context, controller),
-              onSubagents: () => _showSubagents(context, active, zc),
-              onDiagnostics: () => _showLinkDiagnostics(context, zc),
-              onTasks: () => _showAutomationSheet(context, zc, onToast),
-              onUsage: () => _showUsageSheet(context, zc),
-            ),
-            Expanded(
-              child: active == null
-                  ? _EmptyChat(zc: zc, onToast: onToast, setActive: setActive)
-                  : _V4ChatView(
-                      controller: controller,
-                      sessionId: active!,
-                      onToast: onToast,
-                    ),
-            ),
-          ],
-        );
-      },
-    );
+    return active == null
+        ? _EmptyChat(zc: zc, onToast: onToast, setActive: setActive)
+        : _V4ChatView(
+            controller: controller,
+            sessionId: active!,
+            onToast: onToast,
+          );
   }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 墨轨（横向会话条）
+// 会话侧边栏（复测 #4）：DSH 同款左侧抽屉——侧边栏只放对话（搜索 / 新建 /
+// 重命名 / 删除），原墨轨右端的工具入口（诊断/任务/额度/子智能体/设备）
+// 收进底部工具行。
 // ═══════════════════════════════════════════════════════════════════════════
 
-class _SessionRail extends StatelessWidget {
-  const _SessionRail({
-    required this.sessions,
+class _ZcodeSidebar extends StatefulWidget {
+  const _ZcodeSidebar({
+    required this.controller,
     required this.active,
-    required this.zc,
     required this.onOpen,
     required this.onNew,
-    required this.onDevices,
-    required this.onSubagents,
-    required this.onDiagnostics,
-    required this.onTasks,
-    required this.onUsage,
+    required this.onToast,
   });
 
-  final List<AgentSessionSummary> sessions;
+  final AppController controller;
   final String? active;
-  final ZcodeAdapter zc;
-  final ValueChanged<AgentSessionSummary> onOpen;
+  final ValueChanged<String> onOpen;
   final VoidCallback onNew;
-  final VoidCallback onDevices;
-  final VoidCallback onSubagents;
-  final VoidCallback onDiagnostics;
-  final VoidCallback onTasks;
-  final VoidCallback onUsage;
+  final void Function(String) onToast;
+
+  @override
+  State<_ZcodeSidebar> createState() => _ZcodeSidebarState();
+}
+
+class _ZcodeSidebarState extends State<_ZcodeSidebar> {
+  String _query = '';
+
+  ZcodeAdapter get zc => widget.controller.zcode;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      height: 44,
-      decoration: const BoxDecoration(
-        border: Border(bottom: BorderSide(color: Color(0x1AFFFFFF), width: 0.6)),
+    return Drawer(
+      backgroundColor: const Color(0xF60A0B0D),
+      shape: const Border(
+        right: BorderSide(color: Color(0x22FFFFFF), width: 0.8),
       ),
-      child: Row(
-        children: [
-          Expanded(
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              children: [
-                for (final s in sessions)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: _RailChip(
-                      label: s.title.isEmpty ? '未命名' : s.title,
-                      active: s.sessionId == active,
-                      running: s.status == SessionStatus.running,
-                      onTap: () => onOpen(s),
+      child: SafeArea(
+        child: Column(
+          children: [
+            // 头部：吉祥物 + 标题 + 新建
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+              child: Row(
+                children: [
+                  const SizedBox.square(
+                    dimension: 40,
+                    child: MascotMedia(mascot: Mascot.catfox, size: 40, headOnly: true),
+                  ),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Text('会话',
+                        style: TextStyle(
+                            color: Color(0xFFF2F2F3),
+                            fontSize: 17,
+                            fontWeight: FontWeight.w800)),
+                  ),
+                  BouncyPress(
+                    scale: 0.9,
+                    onTap: () {
+                      Navigator.pop(context);
+                      widget.onNew();
+                    },
+                    child: Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(11),
+                        gradient: const LinearGradient(
+                            colors: [Color(0xFFF2F2F3), Color(0xFFB9BCC4)]),
+                      ),
+                      child: const Icon(Icons.add_rounded, size: 20, color: Color(0xFF0A0A0B)),
                     ),
                   ),
-                // 空列表时显示引导链实时阶段（而不是误导性的「尚无会话」）
-                if (sessions.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 4),
-                    child: Center(
-                      child: AnimatedBuilder(
-                        animation: zc,
-                        builder: (context, _) {
-                          final label = _linkPhaseLabel(zc);
-                          return Row(children: [
-                            if (zc.linkPhase != 'ready' &&
-                                zc.linkPhase != 'failed' &&
-                                zc.linkPhase != 'idle') ...[
-                              const SizedBox(
-                                width: 10,
-                                height: 10,
-                                child: CircularProgressIndicator(
-                                    strokeWidth: 1.4, color: Color(0xFF38BDF8)),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            Text(label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    color: zc.linkPhase == 'failed'
-                                        ? Tech.warn
-                                        : Tech.inkFaint,
-                                    fontSize: 11.5)),
-                          ]);
+                ],
+              ),
+            ),
+            // 搜索（本地标题过滤）
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+              child: TextField(
+                style: const TextStyle(color: Tech.ink, fontSize: 13.5),
+                decoration: InputDecoration(
+                  hintText: '搜索会话…',
+                  prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                  isDense: true,
+                  filled: true,
+                  fillColor: Colors.white.withValues(alpha: 0.05),
+                ),
+                onChanged: (v) => setState(() => _query = v),
+              ),
+            ),
+            // 列表
+            Expanded(
+              child: AnimatedBuilder(
+                animation: widget.controller,
+                builder: (context, _) {
+                  final list = widget.controller.sessions
+                      .where((s) => s.platform == AgentPlatform.zcode)
+                      .where((s) =>
+                          _query.trim().isEmpty ||
+                          s.title.toLowerCase().contains(_query.trim().toLowerCase()))
+                      .toList()
+                    ..sort((a, b) => b.lastActiveAt.compareTo(a.lastActiveAt));
+                  if (list.isEmpty) return _emptyPhase(context);
+                  return ListView.builder(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    itemCount: list.length,
+                    itemBuilder: (context, i) {
+                      final s = list[i];
+                      return _ZcodeSessionTile(
+                        title: s.title.isEmpty ? '未命名' : s.title,
+                        active: s.sessionId == widget.active,
+                        running: s.running,
+                        waiting: s.waitingApproval,
+                        lastActiveAt: s.lastActiveAt,
+                        onOpen: () {
+                          Navigator.pop(context);
+                          widget.onOpen(s.sessionId);
                         },
-                      ),
-                    ),
+                        onRename: () => _rename(context, s.sessionId, s.title),
+                        onDelete: () async {
+                          Navigator.pop(context);
+                          try {
+                            await zc.deleteSession(s.sessionId);
+                            widget.onToast('已删除会话');
+                          } catch (e) {
+                            widget.onToast('删除失败：$e');
+                          }
+                        },
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+            // 底部：工具行 + 刷新（原墨轨右端入口收拢于此）
+            Container(
+              decoration: const BoxDecoration(
+                border: Border(top: BorderSide(color: Color(0x1AFFFFFF), width: 0.6)),
+              ),
+              padding: const EdgeInsets.fromLTRB(4, 2, 4, 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: [
+                  _RailIcon(icon: Icons.troubleshoot_rounded, tip: '链路诊断',
+                      onTap: () => _showLinkDiagnostics(context, zc)),
+                  _RailIcon(icon: Icons.schedule_rounded, tip: '定时/闲时任务',
+                      onTap: () => _showAutomationSheet(context, zc, widget.onToast)),
+                  _RailIcon(icon: Icons.bolt_rounded, tip: '额度/统计',
+                      onTap: () => _showUsageSheet(context, zc)),
+                  _RailIcon(icon: Icons.account_tree_outlined, tip: '子智能体',
+                      onTap: () => _showSubagents(context, widget.active, zc)),
+                  _RailIcon(icon: Icons.devices_other_rounded, tip: '设备',
+                      onTap: () => _showDevices(context, widget.controller)),
+                  _RailIcon(icon: Icons.refresh_rounded, tip: '刷新列表', onTap: _refresh),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _refresh() async {
+    await widget.controller.refreshSessions();
+    widget.onToast('已刷新');
+  }
+
+  /// 空列表：显示引导链实时阶段（而不是误导性的「尚无会话」）。
+  Widget _emptyPhase(BuildContext context) {
+    return AnimatedBuilder(
+      animation: zc,
+      builder: (context, _) {
+        final label = _linkPhaseLabel(zc);
+        final pending = zc.linkPhase != 'ready' &&
+            zc.linkPhase != 'failed' &&
+            zc.linkPhase != 'idle';
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.all(22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (pending) ...[
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                        strokeWidth: 1.8, color: Color(0xFF38BDF8)),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                Text(label,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        color: zc.linkPhase == 'failed' ? Tech.warn : Tech.inkFaint,
+                        fontSize: 12.5,
+                        height: 1.5)),
+                if (_query.trim().isNotEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 6),
+                    child: Text('（无匹配标题的会话）',
+                        style: TextStyle(color: Tech.inkFaint, fontSize: 11)),
                   ),
               ],
             ),
           ),
-          _RailIcon(icon: Icons.troubleshoot_rounded, tip: '链路诊断', onTap: onDiagnostics),
-          _RailIcon(icon: Icons.add_comment_outlined, tip: '新对话', onTap: onNew),
-          _RailIcon(icon: Icons.schedule_rounded, tip: '定时/闲时任务', onTap: onTasks),
-          _RailIcon(icon: Icons.bolt_rounded, tip: '额度/统计', onTap: onUsage),
-          _RailIcon(icon: Icons.account_tree_outlined, tip: '子智能体', onTap: onSubagents),
-          _RailIcon(icon: Icons.devices_other_rounded, tip: '设备', onTap: onDevices),
+        );
+      },
+    );
+  }
+
+  Future<void> _rename(BuildContext context, String id, String current) async {
+    final ctrl = TextEditingController(text: current);
+    final t = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重命名会话'),
+        content: TextField(controller: ctrl, autofocus: true),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: const Text('保存')),
         ],
+      ),
+    );
+    if (t == null || t.isEmpty) return;
+    try {
+      await zc.renameSession(id, t);
+      widget.onToast('已重命名');
+    } catch (e) {
+      widget.onToast('重命名失败：$e');
+    }
+  }
+}
+
+class _ZcodeSessionTile extends StatelessWidget {
+  const _ZcodeSessionTile({
+    required this.title,
+    required this.active,
+    required this.running,
+    required this.waiting,
+    required this.lastActiveAt,
+    required this.onOpen,
+    required this.onRename,
+    required this.onDelete,
+  });
+
+  final String title;
+  final bool active;
+  final bool running;
+  final bool waiting;
+  final DateTime lastActiveAt;
+  final VoidCallback onOpen;
+  final VoidCallback onRename;
+  final VoidCallback onDelete;
+
+  String get _ago {
+    final d = DateTime.now().difference(lastActiveAt);
+    if (d.inMinutes < 1) return '刚刚';
+    if (d.inMinutes < 60) return '${d.inMinutes} 分钟前';
+    if (d.inHours < 24) return '${d.inHours} 小时前';
+    return '${d.inDays} 天前';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 2),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: active ? Colors.white.withValues(alpha: 0.12) : Colors.transparent,
+        border: Border.all(
+            color: active ? Colors.white.withValues(alpha: 0.45) : Colors.transparent,
+            width: 0.8),
+      ),
+      child: ListTile(
+        dense: true,
+        visualDensity: VisualDensity.compact,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        leading: waiting
+            ? const Icon(Icons.notification_important_rounded, size: 17, color: Tech.warn)
+            : running
+                ? const Icon(Icons.bolt_rounded, size: 17, color: Color(0xFF38BDF8))
+                : Icon(
+                    Icons.chat_bubble_outline_rounded,
+                    size: 16,
+                    color: active ? Colors.white70 : Tech.inkFaint,
+                  ),
+        title: Text(title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+                color: active ? const Color(0xFFF2F2F3) : Tech.inkDim,
+                fontSize: 13.5,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w500)),
+        subtitle: Text(_ago,
+            style: const TextStyle(color: Tech.inkFaint, fontSize: 10)),
+        onTap: onOpen,
+        onLongPress: () => _menu(context),
+        trailing: PopupMenuButton<String>(
+          icon: const Icon(Icons.more_vert_rounded, size: 15, color: Tech.inkFaint),
+          itemBuilder: (ctx) => const [
+            PopupMenuItem(value: 'rename', child: Text('重命名')),
+            PopupMenuItem(value: 'delete', child: Text('删除会话')),
+          ],
+          onSelected: (v) => switch (v) {
+            'rename' => onRename(),
+            'delete' => onDelete(),
+            _ => null,
+          },
+        ),
+      ),
+    );
+  }
+
+  void _menu(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SafeArea(
+        child: Container(
+          margin: const EdgeInsets.all(12),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            color: const Color(0xF60D0E10),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 0.8),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.edit_outlined, size: 18, color: Colors.white70),
+                title: const Text('重命名', style: TextStyle(fontSize: 13.5)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  onRename();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline_rounded, size: 18, color: Tech.bad),
+                title: const Text('删除会话', style: TextStyle(fontSize: 13.5)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  onDelete();
+                },
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -473,59 +727,6 @@ String _linkPhaseLabel(ZcodeAdapter zc) => switch (zc.linkPhase) {
       'ready' => '已连接 · 桌面端暂无会话，直接发送开始',
       _ => '未连接',
     };
-
-class _RailChip extends StatelessWidget {
-  const _RailChip({
-    required this.label,
-    required this.active,
-    required this.running,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool active;
-  final bool running;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return BouncyPress(
-      scale: 0.93,
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(999),
-          color: active ? Colors.white.withValues(alpha: 0.14) : Colors.white.withValues(alpha: 0.05),
-          border: Border.all(
-              color: active ? Colors.white.withValues(alpha: 0.55) : Colors.white.withValues(alpha: 0.13),
-              width: 0.8),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (running) ...[
-              Container(
-                width: 6,
-                height: 6,
-                decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFF38BDF8)),
-              ),
-              const SizedBox(width: 6),
-            ],
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 140),
-              child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                      color: active ? Colors.white : Tech.inkDim,
-                      fontSize: 12,
-                      fontWeight: active ? FontWeight.w600 : FontWeight.w500)),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
 
 class _RailIcon extends StatelessWidget {
   const _RailIcon({required this.icon, required this.tip, required this.onTap});
@@ -624,9 +825,11 @@ class _EmptyChatState extends State<_EmptyChat> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      // 复测 #2：默认就是大的（136 中央档，与 DSH 同规格）——
+                      // 尺寸由 MascotMedia 统一管线保证，点击只切动作帧。
                       SizedBox.square(
                         dimension: 136,
-                        child: MascotMedia(mascot: Mascot.catfox, size: 136),
+                        child: MascotMedia(mascot: Mascot.catfox, size: 136, circle: false),
                       ),
                       const SizedBox(height: 12),
                       const Text('墨狐已就位', style: TextStyle(color: Color(0xFFF2F2F3), fontSize: 18, fontWeight: FontWeight.w700)),

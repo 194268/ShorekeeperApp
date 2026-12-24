@@ -434,7 +434,7 @@ class _VcpShellState extends State<VcpShell> {
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const MascotMedia(mascot: Mascot.whale, size: 136),
+                                const MascotMedia(mascot: Mascot.whale, size: 136, circle: false),
                                 const SizedBox(height: 8),
                                 Text('连接守岸人中…（等待桥 history 事件）',
                                     style: TextStyle(color: cyan.withValues(alpha: 0.75), fontSize: 12.5)),
