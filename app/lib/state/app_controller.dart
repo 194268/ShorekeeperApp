@@ -130,6 +130,12 @@ class AppController extends ChangeNotifier {
   /// 回复完成提醒总开关（设置页切换；关闭后前台横幅/震动/提示音/后台通知全静默）。
   bool get replyNotifyEnabled => completionNotify.enabled;
 
+  /// 复测 #12 —— 回前台：链路自愈（ZCode relay 半死链路/终态失败重连；
+  /// DSH mux 自带退避重连，这里只补一次快速探活入口）。
+  void resumeLinks() {
+    zcode.resumeLink();
+  }
+
   Future<void> setReplyNotifyEnabled(bool v) async {
     completionNotify.enabled = v;
     await _prefs?.setBool(_prefReplyNotify, v);

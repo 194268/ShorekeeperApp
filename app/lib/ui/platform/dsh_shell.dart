@@ -2091,11 +2091,14 @@ Future<void> _showModelSheet(BuildContext context, DshStore store) {
       builder: (ctx, _) {
         final catalog = store.catalog;
         final groups = catalog?['groups'];
-        final sel = store.values['modelSelection'];
-        final selectedProvider = sel?['provider']?.toString() ??
+        // 复测 #12：选择态在 modelSelection.next（活体实证形状
+        // {lastUsed, next:{provider,model,reasoningEffort}}），旧读顶层键全 null。
+        final sel = store.modelSelection;
+        final selectedProvider = sel['provider']?.toString() ??
             (catalog?['default'] is Map<String, dynamic> ? (catalog?['default'] as Map<String, dynamic>)['provider']?.toString() : null);
-        final selectedModel = sel?['model']?.toString() ??
+        final selectedModel = sel['model']?.toString() ??
             (catalog?['default'] is Map<String, dynamic> ? (catalog?['default'] as Map<String, dynamic>)['model']?.toString() : null);
+        final currentEffort = sel['reasoningEffort']?.toString();
         return SafeArea(
           child: DraggableScrollableSheet(
             expand: false,
@@ -2145,14 +2148,24 @@ Future<void> _showModelSheet(BuildContext context, DshStore store) {
                                 : Text(m['description']!.toString(),
                                     maxLines: 1, overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(color: Tech.inkFaint, fontSize: 11)),
-                            onTap: () => store.selectModel(
-                              provider: g['id']?.toString() ?? '',
-                              model: m['id']?.toString() ?? '',
-                              effort: store.values['modelSelection']?['reasoningEffort']?.toString() ??
-                                  (m['reasoning'] is Map<String, dynamic>
-                                      ? ((m['reasoning'] as Map<String, dynamic>)['defaultEffort'] ?? (m['reasoning'] as Map<String, dynamic>)['defaultEffortId'])?.toString()
-                                      : null),
-                            ),
+                            onTap: () {
+                              // 复测 #12：effort 只在目标模型确实支持该档位时才带
+                              // （glm-5.4 reasoning=null，带 max 会被引擎拒绝）
+                              final r = m['reasoning'];
+                              final ids = r is Map<String, dynamic> && r['efforts'] is List
+                                  ? [for (final e in (r['efforts'] as List))
+                                      if (e is Map<String, dynamic>) e['id']?.toString() ?? '']
+                                  : const <String>[];
+                              final eff =
+                                  currentEffort != null && ids.contains(currentEffort)
+                                      ? currentEffort
+                                      : (ids.isEmpty ? null : ids.first);
+                              store.selectModel(
+                                provider: g['id']?.toString() ?? '',
+                                model: m['id']?.toString() ?? '',
+                                effort: eff,
+                              );
+                            },
                           ),
                     ]
                 else
@@ -2160,51 +2173,64 @@ Future<void> _showModelSheet(BuildContext context, DshStore store) {
                     padding: EdgeInsets.all(8),
                     child: Text('模型目录加载中 / 不可用', style: TextStyle(color: Tech.inkDim, fontSize: 12.5)),
                   ),
-                // 思考强度
-                if ((sel?['reasoningEffortOptions'] as List?)?.isNotEmpty == true ||
-                    sel != null) ...[
-                  const SizedBox(height: 8),
-                  const Text('思考强度', style: TextStyle(color: Tech.ink, fontSize: 14, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
+                // 思考强度：档位来自 catalog 选中模型的 reasoning.efforts
+                // （活体实证 glm-5.3 = low/high/max；旧硬编码 off/low/medium/high
+                // 会发出桌面不认的档位 → 「思考强度不起作用」）。
+                Builder(builder: (ctx) {
+                  final efforts = store.effortOptions;
+                  if (efforts.isEmpty) return const SizedBox.shrink();
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      for (final e in const ['off', 'low', 'medium', 'high'])
-                        if (store.values['modelSelection']?['reasoningEffort'] != null ||
-                            e == 'off')
-                          ChoiceChip(
-                            label: Text(e),
-                            selected: store.values['modelSelection']?['reasoningEffort']?.toString() == e,
-                            onSelected: (_) {
-                              final sel = store.values['modelSelection'];
-                              if (sel == null) return;
-                              store.selectModel(
-                                provider: sel['provider']?.toString() ?? '',
-                                model: sel['model']?.toString() ?? '',
-                                effort: e,
-                              );
-                            },
-                          ),
+                      const SizedBox(height: 8),
+                      const Text('思考强度', style: TextStyle(color: Tech.ink, fontSize: 14, fontWeight: FontWeight.w600)),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        children: [
+                          for (final e in efforts)
+                            ChoiceChip(
+                              label: Text(e),
+                              selected: currentEffort == e,
+                              onSelected: (_) {
+                                final s = store.modelSelection;
+                                if (s['provider'] == null || s['model'] == null) return;
+                                store.selectModel(
+                                  provider: s['provider']?.toString() ?? '',
+                                  model: s['model']?.toString() ?? '',
+                                  effort: e,
+                                );
+                              },
+                            ),
+                        ],
+                      ),
                     ],
-                  ),
-                ],
-                // 权限预设
+                  );
+                }),
+                // 权限预设（复测 #12：走 commands/execute + agentId 必填；
+                // 选中态回显投影 permissions.currentValue）
                 if (store.permissionPresets.isNotEmpty) ...[
                   const SizedBox(height: 8),
-                  const Text('权限预设',
-                      style: TextStyle(color: Tech.ink, fontSize: 14, fontWeight: FontWeight.w600)),
+                  Text('权限预设${store.permissionValue == null ? '' : '（当前 ${store.permissionValue}）'}',
+                      style: const TextStyle(color: Tech.ink, fontSize: 14, fontWeight: FontWeight.w600)),
                   const SizedBox(height: 6),
                   Wrap(
                     spacing: 6,
                     children: [
                       for (final p in store.permissionPresets)
                         ActionChip(
-                          label: Text(p['name']?.toString() ?? p['value']?.toString() ?? '?'),
-                          onPressed: () => store.run(() async {
-                            // docs/phase0/10 S-22：预设应用走斜杠命令 `/permission …`
-                            await store.adapter.client
-                                ?.commandsExecute('/permission ${p['value'] ?? p['id'] ?? ''}');
-                          }, ok: '已应用权限预设 ${p['name'] ?? ''}'),
+                          label: Text(
+                            '${p['name']?.toString() ?? p['value']?.toString() ?? '?'}'
+                            '${store.permissionValue == (p['value'] ?? p['id'])?.toString() ? ' ✓' : ''}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: store.permissionValue == (p['value'] ?? p['id'])?.toString()
+                                  ? PlatformSkin.dsh.accent
+                                  : Tech.ink,
+                            ),
+                          ),
+                          onPressed: () =>
+                              store.applyPermissionPreset((p['value'] ?? p['id'] ?? '').toString()),
                         ),
                     ],
                   ),

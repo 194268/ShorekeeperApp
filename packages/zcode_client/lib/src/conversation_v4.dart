@@ -116,13 +116,20 @@ String zcodeWorkspaceKey(Map<String, dynamic> workspace) {
 /// workspace 订阅 scope（通道面）：identity?.trim() ?? path —— 桌面 bundle
 /// `yj = resolveWorkspaceKey`：`t.workspaceIdentity?.trim() || t.workspacePath`。
 /// workspaceKey 只用于 relay 控制层开桥，**永不进入 scope/topic**。
+///
+/// 复测 #12 修复：**remoteSessionId 必须贯穿**（复测 #10 原始结论，通道重写时
+/// 丢失）——桌面运行时定位（`getExistingClient(w)`）按
+/// workspaceIdentity+remoteSessionId 找存活运行时；远程工作区缺了它，
+/// `existing-only` 订阅必然抛错、`start-if-needed` 也找不到目标运行时。
 Map<String, dynamic> v4Scope(Map<String, dynamic> workspace) {
   final identity =
       (workspace['workspaceIdentity']?.toString() ?? '').trim();
   final path = workspace['workspacePath']?.toString() ?? '';
+  final remote = (workspace['remoteSessionId']?.toString() ?? '').trim();
   return {
     if (identity.isNotEmpty) 'workspaceIdentity': identity,
     if (path.isNotEmpty) 'workspacePath': path,
+    if (remote.isNotEmpty) 'remoteSessionId': remote,
   };
 }
 

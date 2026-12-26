@@ -435,6 +435,7 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
     if (row is! Map<String, dynamic>) return;
     final sessionId = row['sessionId']?.toString() ?? '';
     final title = DshSessionRow(row).title;
+    if (title != null && title.isNotEmpty) _sessionTitles[sessionId] = title;
     final running = row['running'] == true;
     final status = running ? SessionStatus.running : SessionStatus.unknown;
     _eventsController.add(SessionStateEvent(sessionId,
@@ -492,11 +493,19 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
 
   // ---- 会话 ----
 
+  /// 会话标题缓存（turn/end 完成提醒的标题来源；列表/事件到达时刷新）。
+  final Map<String, String> _sessionTitles = {};
+
   @override
   Future<List<AgentSessionSummary>> listSessions() async {
     final client = _client;
     if (client == null || !client.hasAuth) return const [];
     final rows = await client.listSessions();
+    for (final r in rows) {
+      if (r.title != null && r.title!.isNotEmpty) {
+        _sessionTitles[r.sessionId] = r.title!;
+      }
+    }
     return [
       for (final r in rows)
         if (!r.blank)
@@ -550,6 +559,30 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
         }
       case 'user/message':
         _eventsController.add(SessionStateEvent(sessionId, status: SessionStatus.running));
+      case 'turn/end':
+        // 复测 #13：回合终态是**确定性**的完成信号（引擎事件 turn/end 带
+        // reason.kind: completed|aborted|error）。旧实现只靠 3.5s 文本空闲
+        // 猜完成 —— 回合中工具调用一超过 3.5s 就误报「回复完成」。
+        // 这里映射为统一 SessionStateEvent，空闲判据降级为兜底（见
+        // CompletionNotify：见过 turn/end 的会话不再走空闲猜测）。
+        final reason = () {
+          if (data is Map<String, dynamic>) {
+            final r = data['reason'];
+            if (r is Map<String, dynamic>) return r['kind']?.toString() ?? '';
+            if (r is String) return r;
+            return data['kind']?.toString() ?? '';
+          }
+          return '';
+        }().toLowerCase();
+        final status = switch (reason) {
+          'aborted' || 'cancelled' || 'interrupted' => SessionStatus.cancelled,
+          'error' || 'failed' => SessionStatus.error,
+          _ => SessionStatus.completed,
+        };
+        _eventsController.add(SessionStateEvent(sessionId,
+            status: status,
+            title: _sessionTitles[sessionId],
+            lastActiveAt: DateTime.now()));
       case 'session/end-seed':
       case 'session/start':
         break; // 元事件不外发

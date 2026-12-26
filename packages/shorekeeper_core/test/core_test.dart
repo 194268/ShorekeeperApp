@@ -42,4 +42,23 @@ void main() {
       expect(d2.credentialInvalid, isTrue);
     });
   });
+
+  group('AdapterStatus', () {
+    test('复测 #12：clearDetail+detail 同传时 detail 必须胜出', () {
+      const s = AdapterStatus(
+          auth: AuthState.authenticating, link: LinkState.connecting);
+      // 旧实现把精确错误文案（配对被占用 / 桌面未响应引导）清成 null
+      final s2 = s.copyWith(
+          link: LinkState.disconnected,
+          clearDetail: true,
+          detail: '配对被其他终端占用');
+      expect(s2.detail, '配对被其他终端占用');
+      // 只传 clearDetail → 清空
+      final s3 = s2.copyWith(clearDetail: true);
+      expect(s3.detail, isNull);
+      // 不传 detail/clearDetail → 保留
+      final s4 = s2.copyWith(link: LinkState.connected);
+      expect(s4.detail, '配对被其他终端占用');
+    });
+  });
 }

@@ -50,11 +50,14 @@ class _ZcodeShellState extends State<ZcodeShell> {
     _active = widget.initialSession;
     if (_active != null) zc.openSession(_active!);
     _sub = zc.events.listen((e) {
-      if (e is SessionStateEvent && e.status == SessionStatus.completed && mounted) {
-        setState(() {}); // 行状态翻转（complete/interrupted）触发重绘
-      } else if (mounted) {
-        setState(() {});
+      if (!mounted) return;
+      // 复测 #12：会话打开/订阅失败不再静默（「点会话没反应」的直接来源）。
+      // 只对当前打开的会话弹（后台会话重订阅失败不骚扰）。
+      if (e is AgentErrorEvent && (e.sessionId == _active || _active == null)) {
+        _toast(e.message);
+        return;
       }
+      setState(() {});
     });
   }
 
@@ -894,7 +897,7 @@ class _EmptyChatState extends State<_EmptyChat> {
             _InputBarZ(
               controller: _input,
               onSend: _send,
-              onQueue: () {},
+              onQueue: null, // 空对话无排队语义（复测 #12：不再摆死按钮）
               onInterrupt: () {},
               running: false,
               busy: _sending,
@@ -1128,10 +1131,22 @@ class _V4ChatViewState extends State<_V4ChatView> {
             final t = _input.text.trim();
             if (t.isEmpty) return;
             _input.clear();
-            await zc.queueMessage(widget.sessionId, t);
-            widget.onToast('已加入队列（桌面端空闲时自动发送）');
+            try {
+              await zc.queueMessage(widget.sessionId, t);
+              widget.onToast('已加入队列（桌面端空闲时自动发送）');
+            } catch (e) {
+              widget.onToast('排队失败：$e');
+              _input.text = t;
+            }
           },
-          onInterrupt: () => zc.interrupt(widget.sessionId),
+          // 复测 #12：打断失败必须可见（旧实现静默吞掉，按钮像坏的）
+          onInterrupt: () async {
+            try {
+              await zc.interrupt(widget.sessionId);
+            } catch (e) {
+              widget.onToast('打断失败：$e');
+            }
+          },
           running: state?.control?['phase'] == 'running',
         ),
       ],
@@ -1265,20 +1280,34 @@ class _V4ChatViewState extends State<_V4ChatView> {
           body: i.summary ?? '',
           options: i.options,
           onPick: (optionId) async {
-            await zc.respondApproval(i.interactionId, ApprovalOption(
-                optionId: optionId, label: '', kind: optionId == 'decline' ? ApprovalKind.deny : ApprovalKind.allowOnce));
+            try {
+              await zc.respondApproval(i.interactionId, ApprovalOption(
+                  optionId: optionId, label: '', kind: optionId == 'decline' ? ApprovalKind.deny : ApprovalKind.allowOnce));
+            } catch (e) {
+              widget.onToast('审批失败：$e');
+            }
           },
         ),
       V4InteractionKind.userInput => i.freeText
           ? _InkQuestion(prompt: i.prompt ?? '请输入', accent: skin.accent,
-              onAnswer: (t) => zc.answerQuestion(i.interactionId, t))
+              onAnswer: (t) async {
+                try {
+                  await zc.answerQuestion(i.interactionId, t);
+                } catch (e) {
+                  widget.onToast('回答失败：$e');
+                }
+              })
           : _InkApproval(
               title: i.prompt ?? '请选择',
               body: '',
               options: i.options,
               onPick: (optionId) async {
-                await zc.respondApproval(i.interactionId, ApprovalOption(
-                    optionId: optionId, label: '', kind: ApprovalKind.custom));
+                try {
+                  await zc.respondApproval(i.interactionId, ApprovalOption(
+                      optionId: optionId, label: '', kind: ApprovalKind.custom));
+                } catch (e) {
+                  widget.onToast('回答失败：$e');
+                }
               },
             ),
       _ => const SizedBox.shrink(),
@@ -1783,7 +1812,10 @@ class _InputBarZ extends StatelessWidget {
 
   final TextEditingController controller;
   final VoidCallback onSend;
-  final VoidCallback onQueue;
+
+  /// null = 不显示排队按钮（空对话视图没有排队语义，复测 #12：
+  /// 旧版摆了个永远无响应的按钮，是「右边按钮没用」的直接来源之一）。
+  final VoidCallback? onQueue;
   final VoidCallback onInterrupt;
   final bool running;
 
@@ -1822,26 +1854,28 @@ class _InputBarZ extends StatelessWidget {
                 ),
               ),
             ),
-            const SizedBox(width: 8),
-            // 排队（不占用当前运行）
-            Tooltip(
-              message: '加入队列',
-              child: BouncyPress(
-                scale: 0.9,
-                onTap: onQueue,
-                child: Container(
-                  width: 40,
-                  height: 44,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(13),
-                    color: Colors.white.withValues(alpha: 0.05),
-                    border: Border.all(color: Colors.white.withValues(alpha: 0.13), width: 0.7),
+            if (onQueue != null) ...[
+              const SizedBox(width: 8),
+              // 排队（不占用当前运行）
+              Tooltip(
+                message: '加入队列',
+                child: BouncyPress(
+                  scale: 0.9,
+                  onTap: onQueue,
+                  child: Container(
+                    width: 40,
+                    height: 44,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(13),
+                      color: Colors.white.withValues(alpha: 0.05),
+                      border: Border.all(color: Colors.white.withValues(alpha: 0.13), width: 0.7),
+                    ),
+                    child: const Icon(Icons.playlist_add_rounded, size: 18, color: Tech.inkDim),
                   ),
-                  child: const Icon(Icons.playlist_add_rounded, size: 18, color: Tech.inkDim),
                 ),
               ),
-            ),
+            ],
             const SizedBox(width: 8),
             running
                 ? Tooltip(
@@ -2181,10 +2215,10 @@ class _AutomationSheetState extends State<_AutomationSheet> {
                           Padding(
                             padding: const EdgeInsets.all(12),
                             child: Text(
-                                '移动桥未暴露闲时任务列表（桌面 4.2.1 只推生命周期事件）——'
-                                '已订阅 onDynamicOffPeakLifecycle，桌面端有闲时活动时'
-                                '会自动出现在这里；新建请在桌面端操作，或直接在对话里'
-                                '让 agent 用闲时工具建',
+                                '桌面端 4.2.1 未向移动桥暴露闲时任务的列表拉取与新建'
+                                '（只推送生命周期事件）——这里实时积累桌面端闲时活动：\n'
+                                '· 桌面端有任务进入闲时队列时自动出现，运行中的可在此取消；\n'
+                                '· 新建请在桌面端操作，或直接在对话里让 agent 用闲时工具建',
                                 style: const TextStyle(color: Tech.inkFaint, fontSize: 12, height: 1.5)),
                           )
                         else
@@ -2290,6 +2324,21 @@ class _AutomationSheetState extends State<_AutomationSheet> {
     final title = t['title']?.toString() ?? '(未命名)';
     final status = t['status']?.toString() ?? '';
     final pos = t['queuePosition'];
+    final session = t['sessionId']?.toString() ?? '';
+    final execution = t['executionId']?.toString() ?? '';
+    final id = (t['offPeakTaskId'] ?? t['executionId'] ?? t['id'])?.toString() ?? '';
+    // 复测 #12：运行中执行可取消（终端面唯一控制通道 controlOffPeakExecutionV4）
+    final runningLike = status.isEmpty ||
+        status == 'running' ||
+        status == 'queued' ||
+        status == 'pending';
+    final canCancel = runningLike && session.isNotEmpty && execution.isNotEmpty;
+    final created = t['createdAt'];
+    String createdTxt = '';
+    if (created is num && created > 0) {
+      final d = DateTime.fromMillisecondsSinceEpoch(created.toInt());
+      createdTxt = ' · ${d.month}/${d.day} ${d.hour}:${d.minute.toString().padLeft(2, '0')}';
+    }
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -2306,10 +2355,26 @@ class _AutomationSheetState extends State<_AutomationSheet> {
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(title, maxLines: 1, overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Tech.ink, fontSize: 12.5, fontWeight: FontWeight.w600)),
-              Text(pos is num ? '$status · 队列位 $pos' : status,
+              Text('${pos is num ? '$status · 队列位 $pos' : (status.isEmpty ? '运行中' : status)}$createdTxt'
+                      '${id.isEmpty ? '' : ' · ${id.length > 10 ? id.substring(0, 10) : id}'}',
+                  maxLines: 1, overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
             ]),
           ),
+          if (canCancel)
+            Tooltip(
+              message: '取消本次执行',
+              child: InkWell(
+                onTap: () async {
+                  final (r, err) = await widget.zc.controlOffPeakExecution(
+                      sessionId: session, executionId: execution);
+                  widget.onToast(err != null
+                      ? '取消失败：$err'
+                      : (r == null ? '桌面端未回执，状态以刷新为准' : '已请求取消闲时执行'));
+                },
+                child: const Icon(Icons.cancel_outlined, size: 16, color: Tech.inkDim),
+              ),
+            ),
         ],
       ),
     );

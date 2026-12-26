@@ -153,6 +153,74 @@
    app/test/completion_notify_test.dart：回放防误报/去抖/去重/开关/
    前后台分流/VCP 不进 Dart 系统通知。
 
+## 5d. 第六轮真机复测（8 条，本轮收口）
+
+1. **主页轮播边缘横向辉光**：`SwipeStreakScope` 的侧缘辉光矩形被裁在轮播
+   容器高度内（首页轮播只占中部 Expanded flex:11），上下缘生硬截断、
+   不覆盖竖屏全高 → 真机上一条「异物辉光」。全局四缘接近辉光本就由挂
+   MaterialApp.builder 的 TouchGlowScope 负责（全屏高度、指尖驱动），
+   局部那份纯属重复 → 删除（速度线保留），视觉归一。
+2. **ZCode 切出再回来连不上**：三层修复——① relay 新增 `resumeIfNeeded()`
+   （回前台：半死链路入站停摆 >20s → 立即重建；kicked → 清踢出节流重连；
+   terminal failed → 同样重连；用户主动断开不动作）；② KICKED 重试阶梯
+   重写（旧实现 60s 内只重试一次、被再次踢出后**永不重试**，其他终端退出
+   后本端永远卡死；现在首踢 2-5s 重试、连踢转 30s 周期直到配对空闲自愈）；
+   ③ AppRoot 挂 WidgetsBindingObserver，resumed → `ZcodeAdapter.resumeLink()`。
+3. **ZCode 读不到会话**：四处根因/加固（bundle host index.js 静态取证 +
+   一次真桌面活体探针，探针被 KICKED 记录跳过）：
+   - **v4Scope 丢 `remoteSessionId`**（复测 #10 原始结论在通道层重写时丢失）
+     ——桌面 `getExistingClient(w)` 按 identity+remoteSessionId 定位存活
+     运行时，远程工作区缺它 → existing-only 订阅必抛、start-if-needed 也
+     找不到目标；现 scope 三件套贯穿；
+   - **sessions-index 固定 `runtimePolicy:'existing-only'`**：工作区无存活
+     运行时直接抛（`getReadOnlyClient` bundle 实证）；改首试不带（桌面默认
+     start-if-needed），失败再退 existing-only；
+   - **AdapterStatus.copyWith 真 bug**：`clearDetail:true` 与 `detail:` 同传
+     时 detail 被清成 null —— 「配对被占用 / 桌面未响应引导 / 开桥失败」
+     等全部精确文案在真机上从未显示过（用户只看到「读不到会话」不知道卡在
+     哪一步）；修复为 detail 胜出；
+   - 任务列表空/活性订阅失败 → 6s 后各补一次重试（运行时可能刚拉起），
+     listTasks 失败时 step detail 带上真实桌面错误。
+4. **ZCode 切会话/思考强度/输入框右钮**：多为 3 的下游——订阅失败点会话
+   没反应=AgentErrorEvent 静默（现只对当前会话 toast）；思考强度切不动=
+   旧 fallback 档位表 ['off','low','high'] 不在桌面声明列表（§20：thought
+   非法直接拒）→ 现按 config.thoughtLevels 本地夹正再发；输入框右钮=旧
+   queueMessage/interrupt 无 try/catch，桥未就绪时静默吞错（「按了没反应」）
+   → 现失败必 toast + 还原输入；空对话视图的排队按钮无语义 → 移除（不再
+   摆死按钮）。
+5. **ZCode 闲时任务**：生命周期事件解析兜底扩展（id 兜底 executionId——
+   运行中执行事件可能只有它，旧解析直接丢弃 → 永远积累不出视图）；
+   新增 `controlOffPeakExecution`（终端面 `controlOffPeakExecutionV4`，
+   bundle 实证 `P1.parse(w.control)` → 运行时 v4/conversation/offPeakControl），
+   运行中行加「取消本次执行」；空态文案改写为明确的能力边界说明。
+6. **DSH 模型/思考强度/权限预设**（本机引擎 4.2.x **活体实证**，探针
+   modelCatalog/selectModel/commandsExecute/permissions 投影全通）：
+   - `modelSelection` 投影真实形状 = `{lastUsed, next:{provider,model,
+     reasoningEffort}}` —— 选择态在 **next** 子对象，旧 UI 读顶层键永远
+     null（选中态不回显、思考档 chips 被 null 门禁隐藏）；
+   - 思考档位真实表来自 catalog 模型 `reasoning.efforts[].id`（活体：
+     glm-5.3 = low/high/max **没有 off**；glm-5.4 reasoning=null）——旧
+     硬编码 off/low/medium/high 会发出引擎不认的档位；现在档位 chips 与
+     默认档全部按目标模型目录生成（切模型时 effort 只在目标模型支持时携带）；
+   - **`commands/execute` 网关校验 `agentId` 必填**（活体：缺失报
+     `gateway/arguments-invalid: missing "agentId"`）—— 旧实现不带 →
+     `/permission` 全部被拒（「权限预设不起作用」的直接根因）；带 agentId
+     活体执行成功且投影 `permissions.currentValue` 立即翻转（read-only ✓）。
+     UI 现按 `permissions.currentValue` 回显当前预设（✓ 高亮）。
+7. **VCP 图片显示为原文**：活体（桥 /img 代理 curl 实测 200 image/webp）
+   证明代理与渲染链路本身是通的；根因 = 模型直接输出的 markdown 图片 URL
+   带**裸空格**（`0106_期待 1.webp`）—— CommonMark 行内目的地不允许裸
+   空格 → 整条 `![…](…)` 退化为纯文本。预处理新增目的地编码 pass（含空白
+   时 Uri.encodeFull：空格→%20、中文→百分号编码，保留已有 %XX）。
+8. **提醒功能优化**：①准确性——DSH 改接引擎 `turn/end` 确定性终态
+   （reason.kind: completed/aborted/error → 统一事件），空闲判据降级为
+   「从未见过 turn/end」会话的兜底，且工具/思考活动同样重置计时（旧实现
+   回合中工具 >3.5s / 长思考必误报）；②横幅摘要改取整段回复头部（旧实现
+   只显示最后一个流分片的断句）+ 标题回填缓存；③横幅点按直达对应平台
+   会话（DSH/ZCode 带 initialSession 深链，VCP 跳平台页）；后台系统通知
+   点击拉起 App 已有（ReplyNotify contentIntent + autoCancel）；④设置
+   开关、VCP/DSH/ZCode 去重边界复核无变化。
+
 ## 6. 需要用户补的事
 
 1. **关闭其他远控终端后复测 ZCode 配对**——本轮所有 `automation/*`、`off-peak-task`、

@@ -317,6 +317,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   /// relay 连接。配对后的引导（bootstrap → bridge → 握手 → 列表）由
   /// `_wireRelay` 的状态监听在**进入 paired 时**触发，并带重试。
   Future<AuthResult> _connectRelay(String sid) async {
+    _lastSid = sid;
     try {
       final relay = _relayOf();
       if (_terminalClientSessionId.isEmpty) _terminalClientSessionId = _newId('term');
@@ -413,6 +414,29 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
       socketFactory: socketFactory,
       onLog: _logLine,
     );
+  }
+
+  /// 最近一次 relay 连接的配对 sid（前台恢复自愈用）。
+  String? _lastSid;
+
+  /// 复测 #12 —— 前台恢复入口（AppRoot 生命周期 resumed 时调用）：
+  /// 「切出 App 再回来连不上」的根因 = 后台期间 socket 被系统挂断后，
+  /// relay 状态机停在 terminal failed / kicked，旧实现永不自愈。
+  /// 现在按当前状态决定：健康链路不动；其余立即重连（清踢出节流）。
+  Future<void> resumeLink() async {
+    if (_disposed || _statusN.value.auth == AuthState.unauthenticated) return;
+    final relay = _relay;
+    if (relay == null) {
+      // 从未连过但已有固定配置 → 静默恢复一次（如启动后立即切出再回来）
+      if (_statusN.value.link == LinkState.disconnected) {
+        final sid = _lastSid ??
+            await _vault?.readSecret(
+                'zcode/${_activeDeviceId ?? ''}', 'sid');
+        if (sid != null && sid.isNotEmpty) await _connectRelay(sid);
+      }
+      return;
+    }
+    relay.resumeIfNeeded();
   }
 
   /// 随机 id：`<prefix>-<base64url>`，字符集满足桌面 `me`（^[A-Za-z0-9._~-]+$）。
@@ -862,6 +886,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   Future<void> _refreshTaskList() async {
     final ch = _channel;
     if (ch == null) return;
+    final gen = _linkGen;
     final scope = _sessionsIndexScope;
     Future<List<dynamic>?> read(String method) async {
       try {
@@ -879,6 +904,8 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
       read('listArchivedTasks'),
     ]);
     if (ch != _channel) return; // 桥已更换
+    // 桌面端语义化错误透传（复测 #12：用户要能看到「为什么没有会话」）
+    final listErr = results[0] == null;
     Set<String> ids(List<dynamic>? list) => {
           for (final raw in list ?? const [])
             if (raw is Map) '${raw['taskId'] ?? raw['sessionId'] ?? raw['id'] ?? ''}',
@@ -942,8 +969,16 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
       ..addAll(seen);
     final ok = listed > 0 || (results[0] != null && items.isEmpty);
     _step('tasks', ok ? ZcodeLinkState.ok : ZcodeLinkState.failed,
-        '$listed 个任务（$source）');
+        '$listed 个任务（$source）${listErr ? '——listTasks 失败（见日志）' : ''}');
     notifyListeners();
+    // 复测 #12：列表空且活性订阅也还没建立 → 6s 后补一次（运行时可能刚拉起）
+    if (listed == 0 && ok == false) {
+      unawaited(Future<void>.delayed(const Duration(seconds: 6)).then((_) async {
+        if (!_disposed && gen == _linkGen && _channel == ch) {
+          await _refreshTaskList();
+        }
+      }));
+    }
     // 驱动首页/搜索的会话列表刷新（AppController 监听 SessionStateEvent）
     if (firstId != null) {
       _eventsController.add(SessionStateEvent(firstId,
@@ -982,6 +1017,12 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
 
   /// 会话索引订阅（活性：运行阶段/待审批/最近回复预览）。可选来源：
   /// 失败每 3s 重试，5 次后放弃（任务列表仍可用）。
+  ///
+  /// 复测 #12 修复：旧实现固定 `runtimePolicy:'existing-only'`——桌面
+  /// `getReadOnlyClient(w, 'existing-only')` 在工作区**没有存活运行时**时
+  /// 直接抛错（历史会话全部收尾后必现）→ 活性永远拿不到。现改为首试
+  /// **不带 runtimePolicy**（桌面默认 start-if-needed，需要时自动拉起
+  /// 只读运行时，与桌面端打开工作区行为一致），失败再退 existing-only。
   Future<void> _subscribeSessionsIndex(int gen) async {
     final ch = _channel;
     if (ch == null) return;
@@ -992,12 +1033,18 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
         arg: _sessionsIndexScope);
     for (var attempt = 1; attempt <= 5; attempt++) {
       if (_disposed || gen != _linkGen || ch != _channel) return;
+      // 第 2 次试 existing-only（避免无谓拉起运行时的兜底路径），其余不带
+      final policy =
+          attempt == 2 ? 'existing-only' : null;
       try {
         final ack = await ch.call(
             ZChannel.zcodeAgent,
             V4Const.cSubscribeSessionsIndex,
             [
-              {..._sessionsIndexScope, 'runtimePolicy': 'existing-only'}
+              {
+                ..._sessionsIndexScope,
+                if (policy != null) 'runtimePolicy': policy,
+              }
             ], timeout: const Duration(seconds: 60));
         if (ch != _channel) return;
         final ackMap = ack is Map ? ack : const {};
@@ -1006,7 +1053,8 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
         _sessionsIndexSubscription = subId;
         _indexSeq = 0;
         _indexLogEpoch = (ackMap['ack'] as Map?)?['logEpoch']?.toString();
-        _step('sessions-index', ZcodeLinkState.ok, 'sub=$subId');
+        _step('sessions-index', ZcodeLinkState.ok,
+            'sub=$subId${policy == null ? '' : '（$policy）'}');
         final staged = List<Map<String, dynamic>>.from(_stagedIndexFrames);
         _stagedIndexFrames.clear();
         for (final f in staged) {
@@ -1014,9 +1062,18 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
         }
         return;
       } catch (e) {
-        _logLine('sessions-index 订阅失败（第 $attempt 次）：$e');
+        final msg = e is ChannelRpcError ? e.message : '$e';
+        _logLine('sessions-index 订阅失败（第 $attempt 次${policy == null ? '' : ' [$policy]'}）：$msg');
         if (attempt == 5) {
-          _step('sessions-index', ZcodeLinkState.failed, '不可用（$e）——任务列表仍可用');
+          _step('sessions-index', ZcodeLinkState.failed,
+              '不可用（$msg）——任务列表仍可用');
+          // 复测 #12：活性订阅失败时任务列表也可能因运行时未热而空 —— 补一次
+          unawaited(Future<void>.delayed(const Duration(seconds: 6))
+              .then((_) async {
+            if (!_disposed && gen == _linkGen && _channel == ch) {
+              await _refreshTaskList();
+            }
+          }));
           return;
         }
         await Future<void>.delayed(const Duration(seconds: 3));
@@ -1183,7 +1240,6 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
             {
               ..._sessionsIndexScope,
               'subscriptionId': sub,
-              'runtimePolicy': 'existing-only',
               if (_indexLogEpoch != null)
                 'base': {'logEpoch': _indexLogEpoch, 'seq': _indexSeq},
             }
@@ -1578,13 +1634,24 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   }
 
   /// 模型/思考等级切换（§20：三字段全必填；thought 取 thoughtLevels）。
+  ///
+  /// 复测 #12：thought 先按会话 config.thoughtLevels 校正——手输目录/旧
+  /// 回显给出的档位若不在桌面声明列表里，switchModelConfig 会被桌面直接
+  /// 拒绝（表现为「思考强度切不动」）；有声明列表时夹到合法档位。
   @override
   Future<void> switchModel(String sessionId,
       {String? provider, String? model, String? thought}) async {
     final cfg = _v4Sessions[sessionId]?.config;
     final p = provider ?? cfg?['provider']?.toString() ?? '';
     final m = model ?? cfg?['model']?.toString() ?? '';
-    final t = thought ?? cfg?['thought']?.toString() ?? 'off';
+    var t = thought ?? cfg?['thought']?.toString() ?? 'off';
+    final levels = (cfg?['thoughtLevels'] as List?)
+        ?.map((e) => e.toString())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (levels != null && levels.isNotEmpty && !levels.contains(t)) {
+      t = levels.contains('off') ? 'off' : levels.first;
+    }
     await _command(sessionId, V4Commands.switchModelConfig,
         V4Commands.switchModelConfigPayload(provider: p, model: m, thought: t));
   }
@@ -1904,18 +1971,29 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
 
   void _onOffPeakLifecycle(Object? event) {
     if (event is! Map) return;
-    // 载荷形状防御式解析：可能是 {task:{…}} / 直接视图 / {snapshot:[…]}。
+    // 载荷形状防御式解析：快照映射 = NQ{offPeakTaskId,title,status,
+    // queuePosition?,sessionId?,createdAt}（bundle 实证），事件通知还可能
+    // 带 executionId/phase 等扩展字段；id 兜底取 executionId（运行中执行
+    // 事件可能只有它——没有就永远积累不出视图，等于「闲时没功能」）。
     void upsert(Map raw) {
       final t = Map<String, dynamic>.from(raw);
-      final id = t['offPeakTaskId']?.toString() ?? '';
+      final id = (t['offPeakTaskId'] ?? t['executionId'] ?? t['id'])
+              ?.toString() ??
+          '';
       if (id.isEmpty) return;
+      final prev = _offPeakTasks[id];
+      // 快照缺 createdAt 时保留旧值（事件流增量可能只带状态翻转）
+      if (!t.containsKey('createdAt') && prev?['createdAt'] != null) {
+        t['createdAt'] = prev!['createdAt'];
+      }
       _offPeakTasks[id] = t;
     }
 
     final task = event['task'];
     if (task is Map) {
       upsert(task);
-    } else if (event['offPeakTaskId'] != null) {
+    } else if (event['offPeakTaskId'] != null ||
+        event['executionId'] != null) {
       upsert(event);
     }
     final snapshot = event['snapshot'];
@@ -1930,6 +2008,34 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   /// 闲时任务列表：生命周期积累视图。**不再**向 off-peak-task 通道发
   /// 必然失败的调用；空列表由 UI 区分「没有任务」与「列表不暴露」。
   List<Map<String, dynamic>> listOffPeakTasks() => offPeakTasks;
+
+  /// 复测 #12 —— 运行中闲时执行的控制（终端面唯一可做的闲时操作）：
+  /// `zcode-agent.controlOffPeakExecutionV4(w)`，桌面实现
+  /// `P1.parse(w.control)` → 运行时 `v4/conversation/offPeakControl`。
+  /// 可做动作：cancel（取消当前执行）；replace_ticket 桌面内部使用不暴露。
+  /// 返回 (结果, 错误文案)。
+  Future<(Object?, String?)> controlOffPeakExecution({
+    required String sessionId,
+    required String executionId,
+    String action = 'cancel',
+  }) {
+    return _serviceCallE(
+        ZChannel.zcodeAgent,
+        'controlOffPeakExecutionV4',
+        [
+          {
+            ..._sessionsIndexScope,
+            'sessionId': sessionId,
+            'executionId': executionId,
+            'control': {
+              'sessionId': sessionId,
+              'executionId': executionId,
+              'action': action,
+            },
+          }
+        ],
+        const Duration(seconds: 12));
+  }
 
   /// 新建闲时任务：4.2.1 移动桥**未暴露**创建（终端面无 offPeak/create，
   /// 桌面窗口侧服务不可达）。返回精确阻塞文案，引导走桌面端或让 agent 建。

@@ -466,9 +466,10 @@ class _TechScrollFeedbackState extends State<TechScrollFeedback>
 }
 
 /// 滑动风纹（复测 #4：首页轮播等横向 Scrollable 的「跟手」视觉反馈）——
-/// 拖拽/甩动期间按滚动速度在滚动轴两侧画速度线 + 侧缘辉光，方向与速度
-/// 实时跟随手指；停止后 ~0.3s 淡出。挂在 Scrollable 外一层即可，
-/// 只响应 depth 0 的滚动通知，不与轮播手势竞争。
+/// 拖拽/甩动期间按滚动速度在滚动轴两侧画速度线，方向与速度实时跟随手指；
+/// 停止后 ~0.3s 淡出。挂在 Scrollable 外一层即可，只响应 depth 0 的滚动
+/// 通知，不与轮播手势竞争。复测 #12：边缘辉光统一交给全局 TouchGlowScope
+/// （全屏高度），本组件不再画局部辉光。
 class SwipeStreakScope extends StatefulWidget {
   const SwipeStreakScope({
     super.key,
@@ -570,6 +571,12 @@ class _SwipeStreakScopeState extends State<SwipeStreakScope>
 }
 
 /// 风纹 painter：滚动越快线越长越亮；方向取速度符号。
+///
+/// 复测 #12：移除旧「侧缘辉光矩形」——SwipeStreakScope 只包住首页轮播
+/// （屏幕中部一段），辉光矩形被裁在轮播高度内、上下缘生硬截断，真机上
+/// 是一条不覆盖全屏的异物辉光。全局的四缘接近辉光已由挂
+/// MaterialApp.builder 的 TouchGlowScope 负责（全屏高度、指尖驱动），
+/// 这里只保留速度线。
 class _SwipeStreakPainter extends CustomPainter {
   _SwipeStreakPainter({
     required this.v,
@@ -614,48 +621,6 @@ class _SwipeStreakPainter extends CustomPainter {
         canvas.drawLine(
             Offset(x, cy - sign * len / 2), Offset(x, cy + sign * len / 2), paint);
       }
-    }
-    // 侧缘辉光：向页序增大滚 → 右缘亮（水平）/下缘亮（垂直）
-    final lead = sign > 0 ? 1.0 : 0.0;
-    final (glowRect, grad) = axis == Axis.horizontal
-        ? (
-            Rect.fromLTWH(w - 70, 0, 70, h),
-            LinearGradient(
-              begin: Alignment.centerRight,
-              end: Alignment.centerLeft,
-              colors: [color.withValues(alpha: 0.20 * alpha), color.withValues(alpha: 0)],
-            )
-          )
-        : (
-            Rect.fromLTWH(0, h - 70, w, 70),
-            LinearGradient(
-              begin: Alignment.bottomCenter,
-              end: Alignment.topCenter,
-              colors: [color.withValues(alpha: 0.18 * alpha), color.withValues(alpha: 0)],
-            )
-          );
-    if (lead > 0) {
-      canvas.drawRect(glowRect, Paint()..shader = grad.createShader(glowRect));
-    }
-    final (glowRect2, grad2) = axis == Axis.horizontal
-        ? (
-            Rect.fromLTWH(0, 0, 70, h),
-            LinearGradient(
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
-              colors: [color.withValues(alpha: 0.20 * alpha), color.withValues(alpha: 0)],
-            )
-          )
-        : (
-            Rect.fromLTWH(0, 0, w, 70),
-            LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [color.withValues(alpha: 0.18 * alpha), color.withValues(alpha: 0)],
-            )
-          );
-    if (lead == 0) {
-      canvas.drawRect(glowRect2, Paint()..shader = grad2.createShader(glowRect2));
     }
   }
 

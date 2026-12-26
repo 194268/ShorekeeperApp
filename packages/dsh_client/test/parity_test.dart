@@ -188,6 +188,17 @@ void main() {
       expect(DshParityApi.fileBlock('rc-1'), {'type': 'file', 'receiptId': 'rc-1'});
     });
 
+    test('复测 #12 活体实证：commands/execute 必带 agentId（网关校验缺失即拒）', () async {
+      reply = {'commandId': 'cmd-1', 'result': {'kind': 'success', 'text': 'preset read-only'}};
+      final c = mk(envelopeClient());
+      final out = await c.commandsExecute('/permission read-only', agentId: 'session-x');
+      expect(out, contains('read-only'));
+      final a = argsOf('commands/execute');
+      expect(a['agentId'], 'session-x');
+      expect(a['line'], '/permission read-only');
+      expect(a['submittedAttachments'], isEmpty);
+    });
+
     test('业务失败（ok:false）抛 DshRpcException 并带错误码', () async {
       final c = mk(MockClient((req) async {
         final body = jsonDecode(utf8.decode(req.bodyBytes)) as Map<String, dynamic>;

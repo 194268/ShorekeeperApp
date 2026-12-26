@@ -826,6 +826,15 @@ class VcpMessageBody extends StatelessWidget {
       r'''<img\s[^>]*?src=["']([^"']+)["'][^>]*>''',
       caseSensitive: false);
 
+  /// 复测 #12：Markdown 图片（目的地含裸空格时整条退化为原文）。
+  static final _mdImg = RegExp(r'!\[([^\]\n]*)\]\(([^)\n]+)\)');
+
+  @visibleForTesting
+  static String preprocessHtmlForTest(String raw) => _preprocessHtml(raw);
+
+  @visibleForTesting
+  Uri? proxyForForTest(String src) => _proxyFor(src);
+
   static String _preprocessHtml(String raw) {
     String sub(String rep, Match m) {
       var r = rep;
@@ -838,6 +847,17 @@ class VcpMessageBody extends StatelessWidget {
     var out = raw;
     // 1) <img> → markdown 图片（保留 src 原样；大小属性丢弃）
     out = out.replaceAllMapped(_imgTag, (m) => '\n![图片](${m.group(1)})\n');
+    // 1b) 复测 #12：模型直接输出的 Markdown 图片，URL 常带**未编码空格/中文**
+    //     （活体：`![图片](http://localhost:6005/pw=…/0106_期待 1.webp)`）——
+    //     CommonMark 行内目的地不允许裸空格 → 整个图片退化为纯文本原文。
+    //     目的地含空白时整体 Uri.encodeFull（保留已有 %XX，空格→%20，
+    //     中文→百分号编码；桥 /img 代理实测编码形态 200 webp）。
+    out = out.replaceAllMapped(_mdImg, (m) {
+      final dest = m.group(2)!;
+      final fixed =
+          RegExp(r'\s').hasMatch(dest) ? Uri.encodeFull(dest.trim()) : dest;
+      return '![${m.group(1)}]($fixed)';
+    });
     // 2) 其余标签
     for (final (re, rep) in _htmlRules) {
       out = out.replaceAllMapped(re, (m) => sub(rep, m));

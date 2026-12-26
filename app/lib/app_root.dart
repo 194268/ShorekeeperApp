@@ -2,10 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import 'design/effects.dart' show BouncyPress;
+import 'design/effects.dart' show BouncyPress, PageMotion, pushPage;
 import 'design/tech_theme.dart';
 import 'notify/completion_notify.dart';
 import 'state/app_controller.dart';
+import 'ui/platform/dsh_shell.dart';
+import 'ui/platform/vcp_shell.dart';
+import 'ui/platform/zcode_shell.dart';
 import 'ui/selector_page.dart';
 
 /// 应用根：「时空交汇处」是唯一首页（P0-1）。
@@ -20,7 +23,7 @@ class AppRoot extends StatefulWidget {
   State<AppRoot> createState() => _AppRootState();
 }
 
-class _AppRootState extends State<AppRoot> {
+class _AppRootState extends State<AppRoot> with WidgetsBindingObserver {
   final AppController _controller = AppController();
   bool _booting = true;
   String? _bootError;
@@ -31,6 +34,8 @@ class _AppRootState extends State<AppRoot> {
   @override
   void initState() {
     super.initState();
+    // 复测 #12：前后台切换监听 —— 回前台时驱动 ZCode 链路自愈重连
+    WidgetsBinding.instance.addObserver(this);
     _controller.init().then((_) {
       if (mounted) setState(() => _booting = false);
     }).catchError((Object e) {
@@ -54,10 +59,21 @@ class _AppRootState extends State<AppRoot> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _bannerSub?.cancel();
     _bannerHide?.cancel();
     _controller.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    // 复测 #12：切出 App 再回来必须自动重连 —— 后台期间 socket 被系统
+    // 挂断后 relay 停在 failed/kicked，旧实现永不自愈。
+    if (state == AppLifecycleState.resumed) {
+      _controller.resumeLinks();
+    }
   }
 
   @override
@@ -120,11 +136,41 @@ class _AppRootState extends State<AppRoot> {
                   padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
                   child: _banner == null
                       ? const SizedBox(width: double.maxFinite)
-                      : _ReplyBanner(
+                        : _ReplyBanner(
                           data: _banner!,
                           onDismiss: () {
                             _bannerHide?.cancel();
                             setState(() => _banner = null);
+                          },
+                          // 复测 #13：横幅点按直达对应平台会话（VCP 无会话
+                          // 深链 → 跳平台页）。
+                          onOpen: () {
+                            _bannerHide?.cancel();
+                            final b = _banner;
+                            setState(() => _banner = null);
+                            if (b == null) return;
+                            final ctx = context;
+                            switch (b.platform) {
+                              case 'DSH':
+                                unawaited(pushPage(
+                                    ctx,
+                                    DshShell(
+                                        controller: _controller,
+                                        initialSession: b.sessionId),
+                                    motion: PageMotion.rise));
+                              case 'ZCode':
+                                unawaited(pushPage(
+                                    ctx,
+                                    ZcodeShell(
+                                        controller: _controller,
+                                        initialSession: b.sessionId),
+                                    motion: PageMotion.drift));
+                              default:
+                                unawaited(pushPage(
+                                    ctx,
+                                    VcpShell(controller: _controller),
+                                    motion: PageMotion.zoom));
+                            }
                           },
                         ),
                 ),
@@ -137,18 +183,24 @@ class _AppRootState extends State<AppRoot> {
   }
 }
 
-/// 回复完成横幅：平台 · 标题 + 状态 + 摘要（复测 #12）。
+/// 回复完成横幅：平台 · 标题 + 状态 + 摘要（复测 #12/#13）。
+/// 点按 = 跳转对应平台会话（[onOpen]）；右侧 ✕ / 停留超时自动收起。
 class _ReplyBanner extends StatelessWidget {
-  const _ReplyBanner({required this.data, required this.onDismiss});
+  const _ReplyBanner({
+    required this.data,
+    required this.onDismiss,
+    this.onOpen,
+  });
 
   final ReplyCompletion data;
   final VoidCallback onDismiss;
+  final VoidCallback? onOpen;
 
   @override
   Widget build(BuildContext context) {
     return BouncyPress(
       scale: 0.98,
-      onTap: onDismiss,
+      onTap: onOpen ?? onDismiss,
       child: Container(
         padding: const EdgeInsets.fromLTRB(14, 11, 10, 11),
         decoration: BoxDecoration(

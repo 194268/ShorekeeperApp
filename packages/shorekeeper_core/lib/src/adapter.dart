@@ -39,7 +39,10 @@ class AdapterStatus {
       AdapterStatus(
         auth: auth ?? this.auth,
         link: link ?? this.link,
-        detail: clearDetail ? null : (detail ?? this.detail),
+        // 复测 #12 修复：clearDetail+detail 同传时 detail 必须胜出 ——
+        // 旧实现把「配对被占用 / 桌面未响应引导」等精确文案全部清成 null，
+        // 用户在真机上永远看不到失败原因。
+        detail: detail != null ? detail : (clearDetail ? null : this.detail),
         lastConnectedAt: lastConnectedAt ?? this.lastConnectedAt,
       );
 }

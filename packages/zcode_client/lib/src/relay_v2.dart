@@ -179,6 +179,7 @@ class ZcodeRelayV2Client {
   StreamSubscription<Object?>? _sockSub;
   int _failures = 0;
   DateTime? _lastKickAt;
+  DateTime? _lastInboundAt;
   bool _disposed = false;
   bool _userClosed = false;
   bool _wasPaired = false;
@@ -253,9 +254,11 @@ class ZcodeRelayV2Client {
   Future<void> _attach(RelaySocket sock) async {
     await _detachSocket();
     _socket = sock;
+    _lastInboundAt = DateTime.now();
     _sockSub = sock.stream.listen(
       (data) {
         if (data is! String) return;
+        _lastInboundAt = DateTime.now();
         try {
           final j = jsonDecode(data) as Map<String, dynamic>;
           if (j['type'] is! String) return;
@@ -324,6 +327,7 @@ class ZcodeRelayV2Client {
       _waitingTimer?.cancel();
       _waitingTimer = null;
       _failures = 0;
+      _lastKickAt = null; // 复测 #12：重新配对成功即清踢出节流
       final rePair = _wasPaired;
       _wasPaired = true;
       final transition = state != RelayState.paired;
@@ -409,7 +413,10 @@ class ZcodeRelayV2Client {
     final code = frame.errorCode ?? 'UNKNOWN';
     final message = frame.raw['message']?.toString();
     if (code == 'KICKED') {
-      // 会话冲突。60s 内只重试一次。
+      // 会话冲突（同一配对已有其他终端在线）。
+      // 复测 #12 修复：旧实现 60s 内只重试一次，被再次踢出后**永不重试**——
+      // 其他终端退出后本端永远停在 kicked。现在：首次 2-5s 重试；若仍被踢
+      // （60s 内重复），转入 30s 周期重试直到配对空闲（其他终端离开后自愈）。
       final now = DateTime.now();
       final last = _lastKickAt;
       _lastKickAt = now;
@@ -417,11 +424,13 @@ class ZcodeRelayV2Client {
       _stopTimers();
       unawaited(_detachSocket());
       _setState(RelayState.kicked);
-      final skip = last != null && now.difference(last).inMilliseconds < 60000;
-      if (!skip && !_disposed && !_userClosed) {
+      final rapid = last == null || now.difference(last).inMilliseconds >= 60000;
+      if (!_disposed && !_userClosed) {
         _reconnect?.cancel();
         _reconnect = Timer(
-            Duration(milliseconds: 2000 + _math.nextInt(3001)),
+            rapid
+                ? Duration(milliseconds: 2000 + _math.nextInt(3001))
+                : const Duration(seconds: 30),
             () => deviceSid != null ? connect(deviceSid!) : null);
       }
       return;
@@ -534,6 +543,36 @@ class ZcodeRelayV2Client {
     _outboundQueue.clear();
     await _detachSocket();
     _setState(RelayState.disconnected);
+  }
+
+  /// 复测 #12 —— 前台恢复（App 切出再回来）时的链路自愈：
+  /// - 后台期间 socket 被系统挂断 → 常见终态（desktop-disconnected /
+  ///   session-expired 等 [RelayFailure.terminal]）不自动重连，回来后永远
+  ///   停在 failed——这里解除节流立即重连；
+  /// - kicked 被节流卡住 → 同样立即重试；
+  /// - 仍显示 paired 但入站帧已停 >20s（半死链路）→ 立即重建。
+  /// 用户主动断开（[_userClosed]）时不动作。
+  void resumeIfNeeded() {
+    if (_disposed || _userClosed || deviceSid == null) return;
+    if (state == RelayState.paired) {
+      final last = _lastInboundAt;
+      final stale = last == null ||
+          DateTime.now().difference(last) > const Duration(seconds: 20);
+      if (!stale) return; // 链路健康：心跳自然会验证
+      _log('resume: paired 但入站停摆 >20s → 重建链路');
+      _scheduleReconnect(immediate: true);
+      return;
+    }
+    _log('resume: state=$state → 立即重连');
+    _lastKickAt = null; // 解除踢出节流（切出期间占用方可能已退出）
+    lastFailure = null;
+    _reconnect?.cancel();
+    _reconnect = null;
+    unawaited(_detachSocket());
+    _setState(RelayState.connecting);
+    _reconnect = Timer(
+        const Duration(milliseconds: 300),
+        () => deviceSid != null ? connect(deviceSid!) : null);
   }
 
   Future<void> dispose() async {

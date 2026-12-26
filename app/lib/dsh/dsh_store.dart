@@ -724,14 +724,87 @@ class DshStore extends ChangeNotifier {
   }
 
   String? get currentModel {
-    final ms = values['modelSelection'];
-    if (ms is Map<String, dynamic>) {
-      final p = ms['provider']?.toString();
-      final m = ms['model']?.toString();
-      if (m != null && m.isNotEmpty) return p == null ? m : '$p · $m';
+    final sel = modelSelection;
+    final m = sel['model']?.toString();
+    if (m != null && m.isNotEmpty) {
+      final p = sel['provider']?.toString();
+      return (p == null || p.isEmpty) ? m : '$p · $m';
     }
     return transcript.model;
   }
+
+  /// 复测 #12 活体实证：`modelSelection` 投影形状 =
+  /// `{lastUsed, next:{provider, model, reasoningEffort}}` —— 选择态在
+  /// **`next`** 子对象里；旧实现读顶层键永远拿到 null（选中态不回显、
+  /// 思考强度 chips 全被 null 门禁隐藏）。
+  Map<String, dynamic> get modelSelection {
+    final ms = values['modelSelection'];
+    if (ms is Map<String, dynamic>) {
+      final next = ms['next'];
+      if (next is Map<String, dynamic>) return next;
+      return ms; // 兼容可能的旧引擎形状
+    }
+    return const {};
+  }
+
+  /// 当前权限预设值（投影 `permissions.currentValue`，活体实证存在）。
+  String? get permissionValue {
+    final p = values['permissions'];
+    if (p is Map<String, dynamic>) {
+      final v = p['currentValue']?.toString();
+      if (v != null && v.isNotEmpty) return v;
+    }
+    return null;
+  }
+
+  /// 当前选中模型可用的思考强度档位（来自 catalog 该模型的
+  /// reasoning.efforts[].id；活体实证 glm-5.3 = low/high/max，**没有 off**
+  /// ——旧 UI 硬编码 off/low/medium/high，选 off/medium 桌面直接拒）。
+  List<String> get effortOptions {
+    final sel = modelSelection;
+    final provider = sel['provider']?.toString();
+    final model = sel['model']?.toString();
+    final groups = catalog?['groups'];
+    if (groups is List) {
+      for (final g in groups) {
+        if (g is! Map<String, dynamic>) continue;
+        if (provider != null && provider.isNotEmpty && g['id']?.toString() != provider) {
+          continue;
+        }
+        final models = g['models'];
+        if (models is! List) continue;
+        for (final m in models) {
+          if (m is! Map<String, dynamic>) continue;
+          if (model != null && model.isNotEmpty && m['id']?.toString() != model) {
+            continue;
+          }
+          final r = m['reasoning'];
+          if (r is Map<String, dynamic>) {
+            final efforts = r['efforts'];
+            if (efforts is List) {
+              final ids = [
+                for (final e in efforts)
+                  if (e is Map<String, dynamic> && e['id']?.toString().isNotEmpty == true)
+                    e['id'].toString(),
+              ];
+              if (ids.isNotEmpty) return ids;
+            }
+          }
+          return const [];
+        }
+      }
+    }
+    return const [];
+  }
+
+  /// 应用权限预设（活体实证：`/permission <value>` 走 commands/execute，
+  /// **agentId 必填**；成功后投影 permissions.currentValue 立即翻转）。
+  Future<bool> applyPermissionPreset(String value) => run(() async {
+        final id = active;
+        if (id == null) throw const FormatException('没有打开的会话');
+        await _need().commandsExecute('/permission $value', agentId: id);
+        await refreshProjections();
+      }, ok: '已应用权限预设 $value', fail: '应用权限预设失败');
 
   String? get activeCwd {
     final wd = values['workingDirectory'];

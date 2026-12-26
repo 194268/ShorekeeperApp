@@ -385,8 +385,14 @@ extension DshParityApi on DshClient {
   Future<List<dynamic>> commandsList() => _list('commands/list', {});
 
   /// `commands/execute`：line, submittedAttachments → 输出文本（不发给模型）。
-  Future<String> commandsExecute(String line, {List<Object?> attachments = const []}) async {
-    final v = await _raw('commands/execute', {'line': line, 'submittedAttachments': attachments});
+  ///
+  /// 复测 #12 活体实证：本机引擎 4.2.x 网关校验 **`agentId` 必填**
+  /// （缺失报 `gateway/arguments-invalid: missing "agentId"`）——旧实现只发
+  /// line+submittedAttachments，权限预设/斜杠命令全部被网关拒绝。
+  Future<String> commandsExecute(String line,
+      {required String agentId, List<Object?> attachments = const []}) async {
+    final v = await _raw('commands/execute',
+        {'agentId': agentId, 'line': line, 'submittedAttachments': attachments});
     return v?.toString() ?? '';
   }
 
