@@ -56,6 +56,8 @@ class SettingsShell extends StatelessWidget {
               const SizedBox(height: 14),
               _GuardCard(controller: controller),
               const SizedBox(height: 14),
+              _ReplyNotifyCard(controller: controller),
+              const SizedBox(height: 14),
               const GlassPanel(
                 padding: EdgeInsets.all(16),
                 child: Column(
@@ -378,6 +380,53 @@ class _GuardCardState extends State<_GuardCard> {
                   color: _probeOk! ? Tech.ok : Tech.bad,
                 ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 回复完成提醒（复测 #12）：总开关——前台横幅+震动+提示音；后台系统通知
+// （DSH/ZCode 走 reply_notify 通道；VCP 后台由原生守听负责）。
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _ReplyNotifyCard extends StatelessWidget {
+  const _ReplyNotifyCard({required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    return GlassPanel(
+      tint: PlatformSkin.dsh.accent,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const _CardHeader(
+                icon: Icons.notifications_rounded,
+                title: '回复完成提醒',
+              ),
+              const Spacer(),
+              AnimatedBuilder(
+                animation: controller,
+                builder: (context, _) => Switch(
+                  value: controller.replyNotifyEnabled,
+                  activeColor: Tech.cyan,
+                  onChanged: (v) => controller.setReplyNotifyEnabled(v),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'DSH / ZCode / VCP 会话生成完成时提醒：前台顶部横幅 + 震动 + 提示音，'
+            '后台系统通知。AG 在网页面内完成，App 无回复流，不提醒。',
+            style: TextStyle(color: Tech.inkDim, fontSize: 12, height: 1.5),
           ),
         ],
       ),

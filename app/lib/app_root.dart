@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import 'design/effects.dart' show BouncyPress;
 import 'design/tech_theme.dart';
+import 'notify/completion_notify.dart';
 import 'state/app_controller.dart';
 import 'ui/selector_page.dart';
 
@@ -20,6 +24,9 @@ class _AppRootState extends State<AppRoot> {
   final AppController _controller = AppController();
   bool _booting = true;
   String? _bootError;
+  StreamSubscription<ReplyCompletion>? _bannerSub;
+  ReplyCompletion? _banner;
+  Timer? _bannerHide;
 
   @override
   void initState() {
@@ -34,10 +41,21 @@ class _AppRootState extends State<AppRoot> {
         });
       }
     });
+    // 回复完成提醒（复测 #12）：前台顶部横幅，4s 自动收起
+    _bannerSub = _controller.completionNotify.banners.listen((c) {
+      if (!mounted) return;
+      setState(() => _banner = c);
+      _bannerHide?.cancel();
+      _bannerHide = Timer(const Duration(milliseconds: 4200), () {
+        if (mounted) setState(() => _banner = null);
+      });
+    });
   }
 
   @override
   void dispose() {
+    _bannerSub?.cancel();
+    _bannerHide?.cancel();
     _controller.dispose();
     super.dispose();
   }
@@ -89,8 +107,97 @@ class _AppRootState extends State<AppRoot> {
             _controller.clearSnackbar();
           });
         }
-        return SelectorPage(controller: _controller);
+        return Stack(
+          children: [
+            SelectorPage(controller: _controller),
+            // 回复完成横幅（复测 #12）：顶部浮层，点按收起
+            AnimatedSlide(
+              duration: const Duration(milliseconds: 280),
+              curve: Curves.easeOutCubic,
+              offset: _banner == null ? const Offset(0, -1.4) : Offset.zero,
+              child: SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+                  child: _banner == null
+                      ? const SizedBox(width: double.maxFinite)
+                      : _ReplyBanner(
+                          data: _banner!,
+                          onDismiss: () {
+                            _bannerHide?.cancel();
+                            setState(() => _banner = null);
+                          },
+                        ),
+                ),
+              ),
+            ),
+          ],
+        );
       },
+    );
+  }
+}
+
+/// 回复完成横幅：平台 · 标题 + 状态 + 摘要（复测 #12）。
+class _ReplyBanner extends StatelessWidget {
+  const _ReplyBanner({required this.data, required this.onDismiss});
+
+  final ReplyCompletion data;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    return BouncyPress(
+      scale: 0.98,
+      onTap: onDismiss,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(14, 11, 10, 11),
+        decoration: BoxDecoration(
+          color: const Color(0xE6030A18),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Tech.cyan.withValues(alpha: 0.45), width: 0.8),
+          boxShadow: [
+            BoxShadow(color: Tech.cyan.withValues(alpha: 0.18), blurRadius: 22),
+          ],
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.task_alt_rounded, size: 18, color: Tech.cyan),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${data.platform} · ${data.title}  ${data.status}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        color: Tech.ink, fontSize: 13, fontWeight: FontWeight.w600),
+                  ),
+                  if (data.snippet != null && data.snippet!.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      data.snippet!,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          color: Tech.inkDim, fontSize: 11.5, height: 1.3),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            GestureDetector(
+              onTap: onDismiss,
+              child: const Padding(
+                padding: EdgeInsets.all(6),
+                child: Icon(Icons.close_rounded, size: 15, color: Tech.inkFaint),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

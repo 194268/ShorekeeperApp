@@ -57,6 +57,10 @@ class V4Const {
   static const cSendCommand = 'sendConversationCommandV4';
   static const eConversationFrame = 'onDynamicConversationFrame';
   static const eSessionsIndexFrame = 'onDynamicSessionsIndexFrame';
+
+  /// 闲时任务生命周期通知（ds.offPeakLifecycle → 终端面 onDynamicOffPeakLifecycle；
+  /// 4.2.1 移动桥上闲时列表的唯一来源，复测 #11）。
+  static const eOffPeakLifecycle = 'onDynamicOffPeakLifecycle';
 }
 
 // ---------------- JSON-RPC 信封 ----------------

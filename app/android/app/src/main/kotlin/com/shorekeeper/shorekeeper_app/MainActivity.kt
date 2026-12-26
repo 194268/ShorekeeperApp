@@ -122,6 +122,19 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // 回复完成通知（复测 #12）：应用后台时 Dart 侧 CompletionNotify 下发 show
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, ReplyNotify.METHOD_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "show" -> {
+                        val args = call.arguments<Map<*, *>>() ?: emptyMap<Any, Any>()
+                        ReplyNotify.show(this, args)
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
     }
 
     override fun onDestroy() {

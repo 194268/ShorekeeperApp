@@ -839,6 +839,11 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     _convListenCancel = ch.addEventListener(
         ZChannel.zcodeAgent, V4Const.eConversationFrame, _onConversationWireFrame,
         arg: _sessionsIndexScope);
+    // 闲时任务生命周期（复测 #11：移动桥唯一的闲时列表来源）
+    _offPeakListenCancel?.call();
+    _offPeakListenCancel = ch.addEventListener(ZChannel.zcodeAgent,
+        V4Const.eOffPeakLifecycle, _onOffPeakLifecycle,
+        arg: _sessionsIndexScope);
     await _refreshTaskList();
     if (!alive()) return;
     // 列表到手即算就绪；活性订阅与已打开会话的重订在后台进行
@@ -1058,6 +1063,9 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     _indexListenCancel = null;
     _convListenCancel?.call();
     _convListenCancel = null;
+    _offPeakListenCancel?.call();
+    _offPeakListenCancel = null;
+    _offPeakTasks.clear();
     _sessionsIndexSubscription = null;
     _stagedIndexFrames.clear();
     _stagedConvFrames.clear();
@@ -1658,29 +1666,58 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   /// 服务通道 RPC（channel.service 面按方法名分发；失败返回 null 不抛）。
   static const _svcTimeout = Duration(seconds: 12);
 
-  Future<Object?> _serviceCall(String channel, String method,
-      [List<Object?> args = const []]) async {
+  /// 复测 #11：带错误透传的调用 —— 返回 (结果, 错误文案)。桌面端抛错时
+  /// UI 显示**真实错误**（如 no_active_workspace）而不是笼统的「未响应」。
+  Future<(Object?, String?)> _serviceCallE(String channel, String method,
+      [List<Object?> args = const [],
+      Duration timeout = _svcTimeout]) async {
     final ch = _channel;
-    if (ch == null) return null;
+    if (ch == null) return (null, '通道未建立（桌面桥未就绪）');
     try {
-      return await ch.call(channel, method, args, timeout: _svcTimeout);
+      return (await ch.call(channel, method, args, timeout: timeout), null);
     } catch (e) {
       _logLine('$channel.$method 失败：$e');
-      return null;
+      return (null, '$e');
     }
   }
 
-  /// 自定义超时变体（自动化/闲时操作用短超时快速失败）。
-  Future<Object?> _serviceCallT(String channel, String method,
-      List<Object?> args, Duration timeout) async {
-    final ch = _channel;
-    if (ch == null) return null;
-    try {
-      return await ch.call(channel, method, args, timeout: timeout);
-    } catch (e) {
-      _logLine('$channel.$method 失败：$e');
-      return null;
+  Future<Object?> _serviceCall(String channel, String method,
+      [List<Object?> args = const []]) async {
+    final (r, _) = await _serviceCallE(channel, method, args);
+    return r;
+  }
+
+  /// 使用统计（复测 #11 根因修复）：**zcode-agent 通道 getAppUsageStats**。
+  ///
+  /// 旧实现走 usage-stats 通道 getSnapshot —— 那是桌面 UI 的 BigModel 外部
+  /// API 统计（需要桌面 bigmodel API key，否则抛 no_bigmodel_api_key），
+  /// 不是移动终端面。终端面真身在 zcode-agent 大对象上（bundle 4.2.1
+  /// host index.js `getAppUsageStats(w)`）：`{range, timeZone}` → 运行时
+  /// `v4/usage/stats`，返回 `{range,generatedAt,timeZone,source:'agent-db',
+  /// summary,heatmap,dailyModelUsage,models,tools}`（zod schema eB 逐字）。
+  Future<(Map<String, dynamic>?, String?)> usageStatsE({String range = '7d'}) async {
+    final off = DateTime.now().timeZoneOffset.inMinutes;
+    final sign = off < 0 ? '-' : '+';
+    final abs = off.abs();
+    final tzStr = '$sign${(abs ~/ 60).toString().padLeft(2, '0')}:'
+        '${(abs % 60).toString().padLeft(2, '0')}';
+    final (r, err) = await _serviceCallE(ZChannel.zcodeAgent, 'getAppUsageStats', [
+      {'range': range, 'timeZone': tzStr}
+    ]);
+    if (err != null) {
+      // 桌面语义化错误转可读文案（bundle getUsageStatsSnapshot 的抛错点）
+      if (err.contains('no_active_workspace')) {
+        return (null, '当前工作区没有活动运行时——先打开一个会话再刷新');
+      }
+      return (null, err);
     }
+    return (r is Map ? Map<String, dynamic>.from(r) : null,
+        r == null ? '桌面端返回了空统计' : null);
+  }
+
+  Future<Map<String, dynamic>?> usageStats({String range = '7d'}) async {
+    final (r, _) = await usageStatsE(range: range);
+    return r;
   }
 
   /// 额度快照（usage-stats.getEntitlementSnapshot）：remaining{count,percentage,
@@ -1689,14 +1726,6 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     final r = await _serviceCall(ZChannel.usageStats, 'getEntitlementSnapshot', [
       const {}
     ]);
-    return r is Map ? Map<String, dynamic>.from(r) : null;
-  }
-
-  /// 使用统计（usage-stats.getSnapshot{range: all|7d|30d}）：summary/heatmap/
-  /// models[]/tools[] —— 统计面板数据源。
-  Future<Map<String, dynamic>?> usageStats({String range = '7d'}) async {
-    final r = await _serviceCall(
-        ZChannel.usageStats, 'getSnapshot', [{'range': range}]);
     return r is Map ? Map<String, dynamic>.from(r) : null;
   }
 
@@ -1725,94 +1754,185 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     return out;
   }
 
-  /// 定时任务列表（automation RPC 面：方法名两种命名都试——桌面网关内部
-  /// `automation/list` 与服务通道 `automationList`；都失败 → null，UI 用
-  /// 任务列表行的 cronAutomationId 兜底展示）。
-  Future<List<Map<String, dynamic>>?> listAutomations() async {
-    for (final m in const ['automationList', 'automation/list', 'list']) {
-      final r = await _serviceCallT(ZChannel.zcodeTask, m, [
-        _sessionsIndexScope
-      ], const Duration(seconds: 8));
-      if (r is Map) {
-        final list = r['automations'] ?? r['result']?['automations'];
-        if (list is List) {
-          return [for (final a in list) if (a is Map) Map<String, dynamic>.from(a)];
-        }
+  /// 定时任务（复测 #11 根因修复）：**zcode-agent 通道终端面方法**。
+  ///
+  /// 旧实现往 zcode-task 通道发 automationList / automation/list / list ——
+  /// 三个名字都不是 zcodeTaskService 的方法（它只有 listTasks/getTaskMeta/
+  /// goalSession 系列），必然 method-not-found。真身（bundle 4.2.1 host
+  /// index.js 工作区宿主大对象，与 helloConversationV4 同一服务）：
+  /// `listAutomations / createAutomation / updateAutomation /
+  /// deleteAutomation / setAutomationEnabled / restartAutomation /
+  /// runAutomationNow / listAutomationRuns / deleteAutomationRun`。
+  /// 列表项形状 = toProtocolAutomation：automationId/title/cronExpr/prompt/
+  /// modelSelection/mode/targetTaskId/enabled/lifecycleStatus/nextRunAt/
+  /// lastRunAt/runCount/recurring/maxRuns/scheduleRule。
+  Future<(List<Map<String, dynamic>>?, String?)> listAutomationsE() async {
+    final (r, err) = await _serviceCallE(ZChannel.zcodeAgent, 'listAutomations', [
+      _sessionsIndexScope
+    ], const Duration(seconds: 10));
+    if (err != null) {
+      if (err.contains('no_active_workspace')) {
+        return (null, '当前工作区没有活动运行时——先打开一个会话再刷新');
       }
+      return (null, err);
     }
-    return null;
+    List raw;
+    if (r is List) {
+      raw = r; // 终端面 listAutomations 直接返回数组（o.list(w)）
+    } else if (r is Map && r['automations'] is List) {
+      raw = r['automations'] as List; // 兜底：桌面若按 {automations:[…]} 包一层
+    } else {
+      return (null, r == null ? '桌面端返回了空列表' : '返回形状不认识');
+    }
+    final out = <Map<String, dynamic>>[];
+    for (final a in raw) {
+      if (a is! Map) continue;
+      final m = Map<String, dynamic>.from(a);
+      // 内部对象可能没有 lifecycleStatus —— 用 enabled 归一出 UI 需要的状态
+      if (!m.containsKey('lifecycleStatus') && m['enabled'] is bool) {
+        m['lifecycleStatus'] = m['enabled'] == true ? 'active' : 'paused';
+      }
+      out.add(m);
+    }
+    return (out, null);
   }
 
-  /// 新建定时任务（automation/create：cronExpr 或 intervalUnit+interval 二选一）。
+  Future<List<Map<String, dynamic>>?> listAutomations() async {
+    final (r, _) = await listAutomationsE();
+    return r;
+  }
+
+  /// 新建定时任务（终端面 createAutomation：cronExpr / relativeDelayMinutes /
+  /// scheduleRule 三选一；**没有** intervalUnit/interval —— 那是网关→运行时
+  /// 内部面的字段）。
   Future<String?> createAutomation({
     required String prompt,
     String? title,
     String? cronExpr,
-    String? intervalUnit,
-    int? interval,
+    int? relativeDelayMinutes,
     bool recurring = true,
     int? maxRuns,
   }) async {
     final payload = {
-      'workspace': _sessionsIndexScope,
+      ..._sessionsIndexScope,
       'prompt': prompt,
       if (title != null && title.isNotEmpty) 'title': title,
       if (cronExpr != null && cronExpr.isNotEmpty) 'cronExpr': cronExpr,
-      if (intervalUnit != null && intervalUnit.isNotEmpty) 'intervalUnit': intervalUnit,
-      if (interval != null) 'interval': interval,
+      if (relativeDelayMinutes != null) 'relativeDelayMinutes': relativeDelayMinutes,
       'recurring': recurring,
       if (maxRuns != null) 'maxRuns': maxRuns,
     };
-    for (final m in const ['automationCreate', 'automation/create', 'create']) {
-      final r = await _serviceCallT(ZChannel.zcodeTask, m, [payload], const Duration(seconds: 10));
-      if (r is Map && (r['automation'] != null || r['ok'] == true)) {
-        final a = r['automation'];
-        return a is Map ? a['automationId']?.toString() : null;
-      }
-    }
-    return null;
-  }
-
-  /// 暂停/恢复定时任务（automation/pause{paused?}——桌面 schema 只确认了
-  /// pause；恢复走同方法换参或 update enabled，失败即报）。
-  Future<bool> pauseAutomation(String automationId, {bool pause = true}) async {
-    for (final m in const ['automationPause', 'automation/pause', 'pause']) {
-      final r = await _serviceCallT(ZChannel.zcodeTask, m, [
-        {..._sessionsIndexScope, 'automationId': automationId}
-      ], const Duration(seconds: 8));
-      if (r is Map) return true;
-    }
-    return false;
-  }
-
-  /// 删除定时任务。
-  Future<bool> deleteAutomation(String automationId) async {
-    for (final m in const ['automationDelete', 'automation/delete', 'delete']) {
-      final r = await _serviceCallT(ZChannel.zcodeTask, m, [
-        {..._sessionsIndexScope, 'automationId': automationId}
-      ], const Duration(seconds: 8));
-      if (r is Map) return true;
-    }
-    return false;
-  }
-
-  /// 闲时任务列表（off-peak-task 通道，服务方法 list；OffPeakTaskView：
-  /// offPeakTaskId/title/status/queuePosition/sessionId/createdAt）。
-  Future<List<Map<String, dynamic>>?> listOffPeakTasks() async {
-    final r = await _serviceCallT(ZChannel.offPeakTask, 'list', [
-      _sessionsIndexScope
-    ], const Duration(seconds: 8));
+    final (r, err) = await _serviceCallE(ZChannel.zcodeAgent, 'createAutomation',
+        [payload], const Duration(seconds: 12));
+    if (err != null) return null;
     if (r is Map) {
-      final list = r['tasks'] ?? r['result']?['tasks'];
-      if (list is List) {
-        return [for (final t in list) if (t is Map) Map<String, dynamic>.from(t)];
-      }
+      final a = r['automation'] is Map ? r['automation'] : r;
+      return a['automationId']?.toString();
     }
     return null;
   }
 
-  /// 新建闲时任务（off-peak-task.createTask：title/prompt/permissionMode/
-  /// model/thoughtLevel —— 失败时返回错误文案（errorCategory 如 quota_3103）。
+  /// 暂停/恢复定时任务（终端面 setAutomationEnabled{automationId,enabled}）。
+  Future<bool> pauseAutomation(String automationId, {bool pause = true}) async {
+    final (_, err) = await _serviceCallE(
+        ZChannel.zcodeAgent,
+        'setAutomationEnabled',
+        [
+          {..._sessionsIndexScope, 'automationId': automationId, 'enabled': !pause}
+        ],
+        const Duration(seconds: 10));
+    return err == null;
+  }
+
+  /// 删除定时任务（终端面 deleteAutomation{automationId}）。
+  Future<bool> deleteAutomation(String automationId) async {
+    final (_, err) = await _serviceCallE(
+        ZChannel.zcodeAgent,
+        'deleteAutomation',
+        [
+          {..._sessionsIndexScope, 'automationId': automationId}
+        ],
+        const Duration(seconds: 10));
+    return err == null;
+  }
+
+  /// 定时任务运行历史（终端面 listAutomationRuns{automationId} —— 4.2.1
+  /// 已在移动桥暴露，此前 doc 15 记录的「阻塞」是取证面看错层）。
+  Future<List<Map<String, dynamic>>> listAutomationRuns(String automationId) async {
+    final (r, err) = await _serviceCallE(
+        ZChannel.zcodeAgent,
+        'listAutomationRuns',
+        [
+          {..._sessionsIndexScope, 'automationId': automationId}
+        ],
+        const Duration(seconds: 10));
+    if (err != null || r == null) return const [];
+    final raw = r is Map ? (r['runs'] ?? r['items']) : r;
+    if (raw is! List) return const [];
+    return [for (final x in raw) if (x is Map) Map<String, dynamic>.from(x)];
+  }
+
+  // ---- 闲时任务（复测 #11 根因修复）----
+  //
+  // bundle 4.2.1 实证：① `off-peak-task` 通道不在工作区宿主的服务集合里
+  // （remote workspace RPC v1 契约 I$ 无 offPeakTaskService）→ 终端调用
+  // `off-peak-task.list/createTask` 必然 "Service not registered"——这就是
+  // 「通道不可用」的根因；② 终端面上闲时的全部暴露 = zcode-agent 大对象的
+  // `onDynamicOffPeakLifecycle`（事件）+ `controlOffPeakExecutionV4`（运行中
+  // 执行的取消/换票，需要 sessionId+executionId，来自生命周期事件）；
+  // ③ 列表/创建在桌面属于窗口侧服务，移动桥不可达。
+  // 策略：订阅生命周期事件积累任务视图（toProtocolOffPeakTaskSnapshot 形状：
+  // offPeakTaskId/title/status/queuePosition/sessionId/createdAt），无事件时
+  // UI 明示「列表不暴露」，创建卡换成引导文案。
+
+  /// 生命周期事件积累的闲时任务（offPeakTaskId → 视图）。
+  final Map<String, Map<String, dynamic>> _offPeakTasks = {};
+  void Function()? _offPeakListenCancel;
+
+  /// 闲时任务当前视图（createdAt 倒序，上限 20 —— 对齐桌面 offPeakList）。
+  List<Map<String, dynamic>> get offPeakTasks {
+    final list = _offPeakTasks.values.toList()
+      ..sort((a, b) {
+        final ca = a['createdAt'];
+        final cb = b['createdAt'];
+        final ta = ca is num ? ca.toInt() : 0;
+        final tb = cb is num ? cb.toInt() : 0;
+        return tb.compareTo(ta);
+      });
+    return list.take(20).toList();
+  }
+
+  void _onOffPeakLifecycle(Object? event) {
+    if (event is! Map) return;
+    // 载荷形状防御式解析：可能是 {task:{…}} / 直接视图 / {snapshot:[…]}。
+    void upsert(Map raw) {
+      final t = Map<String, dynamic>.from(raw);
+      final id = t['offPeakTaskId']?.toString() ?? '';
+      if (id.isEmpty) return;
+      _offPeakTasks[id] = t;
+    }
+
+    final task = event['task'];
+    if (task is Map) {
+      upsert(task);
+    } else if (event['offPeakTaskId'] != null) {
+      upsert(event);
+    }
+    final snapshot = event['snapshot'];
+    if (snapshot is List) {
+      for (final t in snapshot) {
+        if (t is Map) upsert(t);
+      }
+    }
+    notifyListeners();
+  }
+
+  /// 闲时任务列表：生命周期积累视图。**不再**向 off-peak-task 通道发
+  /// 必然失败的调用；空列表由 UI 区分「没有任务」与「列表不暴露」。
+  List<Map<String, dynamic>> listOffPeakTasks() => offPeakTasks;
+
+  /// 新建闲时任务：4.2.1 移动桥**未暴露**创建（终端面无 offPeak/create，
+  /// 桌面窗口侧服务不可达）。返回精确阻塞文案，引导走桌面端或让 agent 建。
   Future<(String?, String?)> createOffPeakTask({
     required String title,
     required String prompt,
@@ -1820,24 +1940,11 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     String? model,
     String? thoughtLevel,
   }) async {
-    final payload = {
-      'workspace': _sessionsIndexScope,
-      'title': title,
-      'prompt': prompt,
-      if (permissionMode != null) 'permissionMode': permissionMode,
-      if (model != null) 'model': model,
-      if (thoughtLevel != null) 'thoughtLevel': thoughtLevel,
-    };
-    final r = await _serviceCallT(ZChannel.offPeakTask, 'createTask', [payload], const Duration(seconds: 15));
-    if (r is Map) {
-      if (r['ok'] == true) {
-        final t = r['task'];
-        return (t is Map ? t['offPeakTaskId']?.toString() : null, null);
-      }
-      return (null, '${r['errorCategory'] ?? ''} ${r['errorCode'] ?? ''} ${r['error'] ?? ''}'
-          .trim());
-    }
-    return (null, '通道不可用');
+    return (
+      null,
+      '桌面端未向移动桥暴露闲时任务创建（4.2.1 终端面无 offPeak/create）——'
+          '请在桌面端创建，或直接在对话里让 agent 用闲时工具建'
+    );
   }
 
   /// 队列操作（消息排队面板）。

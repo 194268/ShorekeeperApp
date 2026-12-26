@@ -10,6 +10,7 @@ import '../adapters/dsh_adapter.dart';
 import '../adapters/zcode_adapter.dart';
 import '../guard/approval_notify.dart';
 import '../guard/guard_controller.dart';
+import '../notify/completion_notify.dart';
 import '../vault/secure_vault.dart';
 import '../vcp/vcp_bridge_client.dart';
 
@@ -27,6 +28,13 @@ class AppController extends ChangeNotifier {
 
   /// 审批通知栏快捷操作（ApprovalRequestEvent → 系统通知按钮 → 回投适配器）。
   late final ApprovalNotify approvalNotify = ApprovalNotify(registry);
+
+  /// 回复完成提醒（复测 #12）：前台横幅+震动+提示音；后台系统通知。
+  /// VCP 后台由原生守听负责，这里只补前台横幅（noteVcpChatEnd）。
+  late final CompletionNotify completionNotify = CompletionNotify(
+    registry: registry,
+    systemNotify: _showReplySystemNotify,
+  );
 
   List<PairedDevice> _devices = [];
   List<AgentSessionSummary> _sessions = [];
@@ -95,9 +103,15 @@ class AppController extends ChangeNotifier {
         refreshSessions();
       }
     });
-    // legacy KeepAliveService 迁移：chat-end 事件 → 刷新会话列表
+    // legacy KeepAliveService 迁移：chat-end 事件 → 刷新会话列表 + 回复完成提醒
     _guardSub = guard.events.listen((e) {
-      if (e.type == 'chat-end') refreshSessions();
+      if (e.type == 'chat-end') {
+        refreshSessions();
+        if (prefs.getBool(_prefReplyNotify) ?? true) {
+          completionNotify.noteVcpChatEnd(
+              cancelled: e.cancelled);
+        }
+      }
     });
     // 硬性要求：启动即静默恢复
     await dsh.restoreOnBoot();
@@ -105,7 +119,38 @@ class AppController extends ChangeNotifier {
     await antigravity.restoreOnBoot();
     await _maybeStartGuard();
     approvalNotify.start();
+    completionNotify
+      ..enabled = prefs.getBool(_prefReplyNotify) ?? true
+      ..start();
     refreshSessions();
+  }
+
+  static const _prefReplyNotify = 'notify.replyCompleted.enabled';
+
+  /// 回复完成提醒总开关（设置页切换；关闭后前台横幅/震动/提示音/后台通知全静默）。
+  bool get replyNotifyEnabled => completionNotify.enabled;
+
+  Future<void> setReplyNotifyEnabled(bool v) async {
+    completionNotify.enabled = v;
+    await _prefs?.setBool(_prefReplyNotify, v);
+    notifyListeners();
+  }
+
+  /// 后台系统通知出口（原生 ReplyNotify 通道；host 测试环境无实现时静默）。
+  Future<void> _showReplySystemNotify(
+      String platform, String title, String body) async {
+    try {
+      await const MethodChannel('shorekeeper/reply_notify')
+          .invokeMethod<void>('show', {
+        'platform': platform,
+        'title': title,
+        'body': body,
+      });
+    } on MissingPluginException {
+      // host 环境（测试）无原生端
+    } catch (_) {
+      // 通知失败不影响主流程
+    }
   }
 
   /// legacy 守听迁移：DSH 已连接时自动启动 SSE 守听前台服务。

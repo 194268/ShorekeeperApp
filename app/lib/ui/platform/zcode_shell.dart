@@ -2049,10 +2049,12 @@ Future<void> _showModelSheet(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 定时 / 闲时任务 sheet（复测 #0）
-// - 定时：automation RPC 面（automationList / automation/list 双命名尝试；
-//   失败 → 用任务列表行的 cronAutomationId 只读兜底 + 精确记录阻塞）
-// - 闲时：off-peak-task 通道（list / createTask）
+// 定时 / 闲时任务 sheet（复测 #0 → #11 通道层根因修复）
+// - 定时：zcode-agent 终端面 listAutomations/createAutomation/
+//   setAutomationEnabled/deleteAutomation（旧 zcode-task.automationList 等
+//   三个名字全不在 zcodeTaskService 方法表上 → 必然 method-not-found）
+// - 闲时：移动桥唯一来源 = onDynamicOffPeakLifecycle 事件积累；列表拉取与
+//   创建在桌面属窗口侧服务，4.2.1 终端面未暴露 → UI 明示
 // ═══════════════════════════════════════════════════════════════════════════
 
 Future<void> _showAutomationSheet(
@@ -2079,29 +2081,34 @@ class _AutomationSheet extends StatefulWidget {
 
 class _AutomationSheetState extends State<_AutomationSheet> {
   List<Map<String, dynamic>>? _automations;
-  List<Map<String, dynamic>>? _offPeak;
-  String? _blockedNote;
+  String? _autoError;
   bool _creating = false; // false=定时 tab，true=闲时 tab
 
   @override
   void initState() {
     super.initState();
     _load();
+    // 闲时列表来自生命周期事件流（复测 #11）——订阅适配器刷新
+    widget.zc.addListener(_onAdapterChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.zc.removeListener(_onAdapterChanged);
+    super.dispose();
+  }
+
+  void _onAdapterChanged() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _load() async {
-    final autos = await widget.zc.listAutomations();
-    final off = await widget.zc.listOffPeakTasks();
+    setState(() => _autoError = null);
+    final (autos, err) = await widget.zc.listAutomationsE();
     if (!mounted) return;
     setState(() {
       _automations = autos;
-      _offPeak = off;
-      if (autos == null && off == null) {
-        _blockedNote = '桌面端未响应 automation / off-peak 通道（已尝试 '
-            'zcode-task.automationList·automation/list·list 与 '
-            'off-peak-task.list）——该 RPC 面可能未暴露给移动桥，'
-            '任务列表行的 cronAutomationId 仍会标注定时任务';
-      }
+      _autoError = err;
     });
   }
 
@@ -2138,14 +2145,17 @@ class _AutomationSheetState extends State<_AutomationSheet> {
               child: ListView(
                 shrinkWrap: true,
                 children: [
-                  if (_blockedNote != null)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Text(_blockedNote!,
-                          style: const TextStyle(color: Tech.warn, fontSize: 11.5, height: 1.4)),
-                    ),
                   if (!_creating) ...[
-                    if (_automations == null)
+                    if (_autoError != null)
+                      Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Text('定时任务不可用：$_autoError\n\n'
+                            '（复测 #11 已改走 zcode-agent.listAutomations；'
+                            '若提示无活动运行时，先在桌面端打开一个会话）',
+                            style: const TextStyle(
+                                color: Tech.warn, fontSize: 11.5, height: 1.5)),
+                      )
+                    else if (_automations == null)
                       const Padding(
                         padding: EdgeInsets.all(12),
                         child: Center(child: SizedBox(width: 20, height: 20,
@@ -2162,22 +2172,25 @@ class _AutomationSheetState extends State<_AutomationSheet> {
                     const SizedBox(height: 8),
                     _CreateAutomationCard(zc: widget.zc, onToast: widget.onToast, onDone: _load),
                   ] else ...[
-                    if (_offPeak == null)
-                      const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: Center(child: SizedBox(width: 20, height: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2))),
-                      )
-                    else if (_offPeak!.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: Text('暂无闲时任务（下方按钮新建）',
-                            style: TextStyle(color: Tech.inkFaint, fontSize: 12.5)),
-                      )
-                    else
-                      for (final t in _offPeak!) _offPeakRow(t),
-                    const SizedBox(height: 8),
-                    _CreateOffPeakCard(zc: widget.zc, onToast: widget.onToast, onDone: _load),
+                    // 闲时（复测 #11）：列表 = 生命周期事件积累视图；桌面 4.2.1
+                    // 不向移动桥暴露闲时列表拉取与创建 —— 空视图时明示。
+                    Builder(builder: (ctx) {
+                      final off = widget.zc.listOffPeakTasks();
+                      return Column(children: [
+                        if (off.isEmpty)
+                          Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Text(
+                                '移动桥未暴露闲时任务列表（桌面 4.2.1 只推生命周期事件）——'
+                                '已订阅 onDynamicOffPeakLifecycle，桌面端有闲时活动时'
+                                '会自动出现在这里；新建请在桌面端操作，或直接在对话里'
+                                '让 agent 用闲时工具建',
+                                style: const TextStyle(color: Tech.inkFaint, fontSize: 12, height: 1.5)),
+                          )
+                        else
+                          for (final t in off) _offPeakRow(t),
+                      ]);
+                    }),
                   ],
                 ],
               ),
@@ -2419,107 +2432,8 @@ class _CreateAutomationCardState extends State<_CreateAutomationCard> {
   }
 }
 
-/// 新建闲时任务卡。
-class _CreateOffPeakCard extends StatefulWidget {
-  const _CreateOffPeakCard({required this.zc, required this.onToast, required this.onDone});
-
-  final ZcodeAdapter zc;
-  final void Function(String) onToast;
-  final VoidCallback onDone;
-
-  @override
-  State<_CreateOffPeakCard> createState() => _CreateOffPeakCardState();
-}
-
-class _CreateOffPeakCardState extends State<_CreateOffPeakCard> {
-  final _title = TextEditingController();
-  final _prompt = TextEditingController();
-  String _perm = 'yolo';
-  bool _busy = false;
-
-  static const _perms = ['build', 'edit', 'plan', 'yolo', 'guarded'];
-
-  @override
-  void dispose() {
-    _title.dispose();
-    _prompt.dispose();
-    super.dispose();
-  }
-
-  Future<void> _create() async {
-    final title = _title.text.trim();
-    final prompt = _prompt.text.trim();
-    if (title.isEmpty || prompt.isEmpty || _busy) return;
-    setState(() => _busy = true);
-    try {
-      final (id, err) = await widget.zc.createOffPeakTask(
-          title: title, prompt: prompt, permissionMode: _perm);
-      if (id != null) {
-        widget.onToast('闲时任务已排队');
-      } else {
-        widget.onToast('创建失败：${err ?? '桌面端未响应'}');
-      }
-      widget.onDone();
-    } catch (e) {
-      widget.onToast('创建失败：$e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.03),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.14), width: 0.8),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          TextField(
-            controller: _title,
-            style: const TextStyle(color: Tech.ink, fontSize: 12.5),
-            decoration: const InputDecoration(hintText: '任务名', isDense: true),
-          ),
-          const SizedBox(height: 6),
-          TextField(
-            controller: _prompt,
-            maxLines: 2,
-            style: const TextStyle(color: Tech.ink, fontSize: 12.5),
-            decoration: const InputDecoration(hintText: '闲时执行的提示词', isDense: true),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 6,
-            children: [
-              for (final p in _perms)
-                ChoiceChip(
-                  label: Text(_modeLabels[p] ?? p, style: const TextStyle(fontSize: 11)),
-                  selected: _perm == p,
-                  onSelected: (_) => setState(() => _perm = p),
-                ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          GlowButton(
-            label: _busy ? '创建中…' : '创建闲时任务',
-            icon: Icons.nightlight_round,
-            color: Colors.white,
-            outlined: true,
-            busy: _busy,
-            onPressed: _create,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
-// 额度 / 使用统计 sheet（复测 #0：usage-stats.getSnapshot{range}）
+// 额度 / 使用统计 sheet（复测 #11：zcode-agent.getAppUsageStats{range,timeZone}）
 // ═══════════════════════════════════════════════════════════════════════════
 
 Future<void> _showUsageSheet(BuildContext context, ZcodeAdapter zc) {
@@ -2542,6 +2456,7 @@ class _UsageSheet extends StatefulWidget {
 class _UsageSheetState extends State<_UsageSheet> {
   String _range = '7d';
   Map<String, dynamic>? _stats;
+  String? _error;
   bool _loading = true;
 
   @override
@@ -2551,11 +2466,15 @@ class _UsageSheetState extends State<_UsageSheet> {
   }
 
   Future<void> _load() async {
-    setState(() => _loading = true);
-    final r = await widget.zc.usageStats(range: _range);
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final (r, err) = await widget.zc.usageStatsE(range: _range);
     if (!mounted) return;
     setState(() {
       _stats = r;
+      _error = err;
       _loading = false;
     });
   }
@@ -2605,11 +2524,12 @@ class _UsageSheetState extends State<_UsageSheet> {
                       shrinkWrap: true,
                       children: [
                         if (_stats == null)
-                          const Padding(
-                            padding: EdgeInsets.all(12),
-                            child: Text('usage-stats 通道不可用（getSnapshot 未响应）——'
-                                '需要连接到桌面端后重试',
-                                style: TextStyle(color: Tech.warn, fontSize: 12, height: 1.4)),
+                          Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Text('统计不可用：${_error ?? '未知原因'}\n\n'
+                                '（复测 #11 已改走 zcode-agent.getAppUsageStats；'
+                                '若提示无活动运行时，先在桌面端打开一个会话）',
+                                style: const TextStyle(color: Tech.warn, fontSize: 12, height: 1.4)),
                           )
                         else if (summary is! Map)
                           const Padding(

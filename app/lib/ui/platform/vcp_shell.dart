@@ -140,6 +140,9 @@ class _VcpShellState extends State<VcpShell> {
                     busy: false,
                   );
           });
+          // 回复完成提醒（复测 #12）：守听服务未运行时由此兜底触发；
+          // 与 GuardController 的事件双源去重（CompletionNotify 2.5s 窗口）
+          widget.controller.completionNotify.noteVcpChatEnd();
         case 'topic-activity':
           _bridge.fetchState().then((st) {
             if (mounted) setState(() => _state = st);

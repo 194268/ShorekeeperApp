@@ -2,7 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter;
 
-import 'package:flutter/gestures.dart' show PointerDeviceKind, VelocityTracker;
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/scheduler.dart';
@@ -716,6 +716,12 @@ class _TouchGlowScopeState extends State<TouchGlowScope>
 
   void _onDown(PointerDownEvent e) {
     if (e.kind != PointerDeviceKind.touch) return;
+    // 复测 #12：先清「松手后未清干净」的残留轨迹 —— 旧实现里点先于 trail
+    // 本体过期，ticker 一停 released 残骸就永远留在表里，攒满 _maxTrails
+    // 后新指针全被拒 → 特效彻底静音。
+    final nowS = _clock.elapsedMicroseconds / 1e6;
+    _trails.removeWhere(
+        (_, t) => t.released && nowS - t.releasedAt > _trailLife + 0.1);
     if (_trails.length >= _maxTrails) return;
     _trails[e.pointer] = _GlowTrail()
       ..lastPos = e.localPosition
@@ -726,6 +732,10 @@ class _TouchGlowScopeState extends State<TouchGlowScope>
   void _onMove(PointerMoveEvent e) {
     final t = _trails[e.pointer];
     if (t == null || t.released) return;
+    // 复测 #12 根因：按下后手指稍停，_tick 会在「还没有轨迹点」时
+    // ticker.stop()；此后移动只加数据、没有帧驱动 → 光轨画不出来。
+    // 所以移动时必须把 ticker 拉起来。
+    if (!_ticker.isActive) _ticker.start();
     final now = _clock.elapsed;
     final dt = (now - t.lastMoveTime).inMicroseconds / 1e6;
     if (dt <= 0) return;
@@ -780,9 +790,13 @@ class _TouchGlowScopeState extends State<TouchGlowScope>
       }
       t.points.removeWhere((p) => now - p.born > _trailLife);
     }
-    _trails.removeWhere((_, t) => t.released && now - t.releasedAt > _trailLife + 0.1);
-    final visible = _trails.values.any((t) => t.points.isNotEmpty);
-    if (!visible) {
+    _trails.removeWhere((_, t) =>
+        t.released &&
+        (t.points.isEmpty || now - t.releasedAt > _trailLife + 0.1));
+    // 复测 #12：**表空了**才停表 —— 旧条件是「没有可见点」就停，
+    // ① 按下后尚未移动时提前停表（后面移动没了帧驱动，根因）；
+    // ② released trail 本体还没到清理时限就停表，残骸卡满并发额度。
+    if (_trails.isEmpty) {
       _ticker.stop();
       return;
     }
@@ -916,158 +930,6 @@ class _TouchGlowPainter extends CustomPainter {
   bool shouldRepaint(_TouchGlowPainter old) => true;
 }
 
-/// 左缘滑动返回（iOS 同款）：从屏幕左缘 56px 内横向拖动 → 页面跟手位移 +
-/// 触发瞬间轻触觉，松手超过 1/3 宽或高速甩出 → pop，否则弹回。
-///
-/// 复测 #2 根因修复：旧实现用 GestureDetector 的 onHorizontalDrag* ——
-/// 手势竞技场里会被页面内部的横向手势（轮播/Drawer 边缘拖拽）抢走，
-/// 用户完全无感。现在改为**原始指针跟踪**（Listener，不参与竞技场）：
-/// 自判「横向位移显著大于纵向」才激活，纵向滚动完全不受影响。
-class SwipeBackScope extends StatefulWidget {
-  const SwipeBackScope({super.key, required this.child, this.enabled = true});
-
-  final Widget child;
-
-  /// false 时禁用（根路由/无返回目标的页面）。
-  final bool enabled;
-
-  @override
-  State<SwipeBackScope> createState() => _SwipeBackScopeState();
-}
-
-class _SwipeBackScopeState extends State<SwipeBackScope>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _c =
-      AnimationController(vsync: this, duration: const Duration(milliseconds: 240))
-        ..addListener(() => setState(() {}));
-  double _dragDx = 0;
-  Offset _start = Offset.zero;
-  bool _candidate = false; // 指针按住且起手在左缘
-  bool _dragging = false;
-
-  /// 复测 #4：松手速度追踪——旧实现 onPointerUp 固定传 0，「快速甩出」分支
-  /// 永远不触发，滑动返回只剩拖过 30% 宽一条慢路，体感「无感」。
-  final VelocityTracker _tracker = VelocityTracker.withKind(ui.PointerDeviceKind.touch);
-
-  static const _edgeZone = 56.0;
-  static const _activateDx = 14.0;
-
-  bool _canPop() {
-    final route = ModalRoute.of(context);
-    return route != null && route.isFirst == false && Navigator.of(context).canPop();
-  }
-
-  void _onDown(PointerDownEvent e) {
-    if (!widget.enabled || !_canPop()) return;
-    _candidate = e.localPosition.dx <= _edgeZone;
-    if (_candidate) {
-      _start = e.localPosition;
-      _tracker.addPosition(e.timeStamp, e.position);
-    }
-  }
-
-  void _onMove(PointerMoveEvent e) {
-    if (_dragging) {
-      _tracker.addPosition(e.timeStamp, e.position);
-      _applyDrag(e);
-      return;
-    }
-    if (!_candidate) return;
-    final dx = e.localPosition.dx - _start.dx;
-    final dy = e.localPosition.dy - _start.dy;
-    if (dy.abs() > dx.abs() * 1.2 && dy.abs() > 12) {
-      // 纵向意图 → 放弃（让列表滚动）
-      _candidate = false;
-      return;
-    }
-    if (dx > _activateDx) {
-      _dragging = true;
-      HapticFeedback.lightImpact();
-      _applyDrag(e);
-    }
-  }
-
-  void _applyDrag(PointerMoveEvent e) {
-    final inset = _edgeZone - _start.dx; // 起手越靠内，位移起步越靠后
-    setState(() {
-      _dragDx = math.max(0, e.localPosition.dx - _start.dx + inset);
-    });
-  }
-
-  void _finish(double velocityDx) {
-    if (!_dragging) {
-      _candidate = false;
-      return;
-    }
-    _candidate = false;
-    _dragging = false;
-    final w = MediaQuery.sizeOf(context).width;
-    final far = _dragDx > w * 0.30;
-    final fast = velocityDx > 900 && _dragDx > 24;
-    if (far || fast) {
-      HapticFeedback.mediumImpact();
-      _c.forward(from: (_dragDx / w).clamp(0.0, 1.0)).then((_) {
-        if (mounted && _canPop()) Navigator.of(context).maybePop();
-        _c.reset();
-        setState(() => _dragDx = 0);
-      });
-    } else {
-      _c.reverse(from: (_dragDx / w).clamp(0.0, 1.0)).then((_) {
-        if (mounted) setState(() => _dragDx = 0);
-      });
-    }
-  }
-
-  @override
-  void dispose() {
-    _c.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    Widget child = widget.child;
-    final dx = _dragging ? _dragDx : _c.value * MediaQuery.sizeOf(context).width;
-    if (widget.enabled && dx > 0.5) {
-      child = Transform.translate(
-        offset: Offset(dx, 0),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.35),
-                blurRadius: 24,
-                offset: const Offset(-8, 0),
-              ),
-            ],
-          ),
-          child: child,
-        ),
-      );
-    }
-    if (!widget.enabled) return child;
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerDown: _onDown,
-      onPointerMove: _onMove,
-      onPointerUp: (e) {
-        final v = _tracker.getVelocity().pixelsPerSecond.dx;
-        _finish(_dragging ? v : 0);
-      },
-      onPointerCancel: (e) {
-        if (_dragging) {
-          _dragging = false;
-          _candidate = false;
-          _c.reverse(from: (_dragDx / MediaQuery.sizeOf(context).width).clamp(0.0, 1.0));
-        }
-        _candidate = false;
-      },
-      child: child,
-    );
-  }
-}
-
-
 enum PageMotion {
   /// 通用：从右滑入。
   slide,
@@ -1085,21 +947,22 @@ enum PageMotion {
   drop,
 }
 
-/// 推入页面（带平台专属转场 + 左缘滑动返回手势）。
+/// 推入页面（带平台专属转场）。
+///
+/// 复测 #12：移除左缘滑动返回手势（SwipeBackScope）——与页面内横向滑动
+/// （轮播/侧边栏/输入栏）冲突；返回一律走系统返回键/导航按钮与页内按钮。
 Future<T?> pushPage<T>(
   BuildContext context,
   Widget page, {
   PageMotion motion = PageMotion.slide,
   bool opaque = true,
-  bool swipeBack = true,
 }) {
   return Navigator.of(context, rootNavigator: true).push<T>(PageRouteBuilder(
     opaque: opaque,
     barrierColor: null,
     transitionDuration: const Duration(milliseconds: 460),
     reverseTransitionDuration: const Duration(milliseconds: 320),
-    pageBuilder: (_, _, _) =>
-        swipeBack ? SwipeBackScope(child: page) : page,
+    pageBuilder: (_, _, _) => page,
     transitionsBuilder: (context, anim, _, child) {
       final t = CurvedAnimation(
         parent: anim,

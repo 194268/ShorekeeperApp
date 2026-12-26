@@ -91,6 +91,68 @@
    输入框 minHeight 84 与列对齐、发送钮 44 垂直居中——消除「输入框单独
    高出去一截」。
 
+## 5c. 第五轮真机复测（4 条，本轮收口）
+
+1. **「通道不可用」根因修复（bundle 4.2.1 host index.js 实证）**：
+   三个功能全因**方法/通道接错层**——桌面桥终端面是「工作区宿主大对象」
+   （与 helloConversationV4 同一服务，ChannelServer 按通道名注册，
+   web-remote-replayable 白名单 D7e 含 zcode-task/zcode-agent/usage-stats/
+   model-selection/off-peak-task 全部）：
+   - **定时任务**：真身是 zcode-agent 通道 `listAutomations /
+     createAutomation / updateAutomation / deleteAutomation /
+     setAutomationEnabled / restartAutomation / runAutomationNow /
+     listAutomationRuns / deleteAutomationRun`。旧实现发 zcode-task 通道
+     automationList/automation/list/list——三个名字都不在 zcodeTaskService
+     方法表（只有 listTasks/getTaskMeta/goalSession 系列）→ method-not-found
+     →「通道不可用」。注意终端面 createAutomation 的调度字段是
+     cronExpr/relativeDelayMinutes/scheduleRule，**没有** intervalUnit/interval
+     （那是网关→运行时内部面字段）；列表项 = toProtocolAutomation（含
+     enabled/lifecycleStatus/nextRunAt/runCount…）。运行历史 listAutomationRuns
+     其实已在终端面暴露——doc 15 前文「阻塞」记录看错层，已解除。
+   - **使用统计**：真身是 zcode-agent `getAppUsageStats {range,timeZone}`
+     → 运行时 `v4/usage/stats`，返回 `{range,generatedAt,timeZone,
+     source:'agent-db',summary,heatmap,dailyModelUsage,models,tools}`
+     （zod eB 逐字；range 枚举 Qy=["all","7d","30d"]；summary 含
+     totalTokens/cacheHitRate/avgTimeToFirstTokenMs/activeDays/favoriteModel…）。
+     旧实现发 usage-stats 通道 getSnapshot——那是桌面 UI 的 BigModel 外部
+     API 统计（无桌面 bigmodel key 时抛 no_bigmodel_api_key），不是移动面。
+     UI 解析字段本就与 eB 对齐，只是接错了通道。错误透传：新增
+     `_serviceCallE` 返回 (结果, 错误文案)，桌面语义化错误
+     （no_active_workspace 等）直接显示，不再笼统「未响应」。
+   - **闲时任务**：`off-peak-task` 通道**不在工作区宿主服务集合**（remote
+     workspace RPC v1 契约 I$ 无 offPeakTaskService）→ 终端调用必然
+     "Service not registered"。终端面闲时的全部暴露 =
+     zcode-agent 的 `onDynamicOffPeakLifecycle`（事件，载荷按
+     toProtocolOffPeakTaskSnapshot 防御解析）+ `controlOffPeakExecutionV4`
+     （运行中执行 cancel/replace_ticket，需 sessionId+executionId）。
+     列表拉取与创建在桌面属窗口侧服务，4.2.1 移动桥不可达 →
+     现改为生命周期事件积累视图 + 空态明示「桌面未暴露列表/创建，请桌面端
+     操作或让 agent 用闲时工具建」。
+2. **左滑返回手势移除**：pushPage 不再包 SwipeBackScope（类已删）；
+   返回走系统返回键/导航与页内按钮。轮播/侧边栏横向滑动不再有边缘手势
+   争抢。DSH/ZCode 侧边栏 drawer 的边缘拖拽维持禁用（≈ 按钮 + 会话行点按
+   不变）。
+3. **滑动特效不显示根因（TouchGlowScope 两处生命周期 bug）**：
+   ① `_tick` 的停止条件是「没有可见点」——按下后手指稍停，首个 vsync
+   就把 ticker 停了；之后 `_onMove` 只加数据不重启 ticker → 没有帧驱动，
+   光轨永远画不出来（真机「按下→稍停→移动」的正常节奏 100% 命中）。
+   ② 点先于 trail 本体过期时 ticker 停表，released 残骸永留表内，攒满
+   3 个（_maxTrails）后新指针全被拒 → 特效彻底静音。修复：移动时拉起
+   ticker；停止条件改为「表空才停」；onDown 先清残留；空 trail 立即回收。
+4. **回复完成提醒（新功能）**：触发源——DSH follow 投影 assistant/message
+   （TextDelta）+ 同会话 3.5s 空闲判完成；ZCode V4 turnHeader/assistantText
+   终态（SessionStateEvent completed/cancelled/error，1.5s 去抖）；
+   VCP 原生守听 chat-end（GuardController + VcpShell 双源，2.5s 去重）。
+   防误报闸门：10 分钟内有活动迹象才提醒（滤掉订阅回放的历史终态）。
+   前台 = 顶部横幅（AppRoot Stack 浮层，4.2s 自动收起）+ 震动 + 提示音；
+   后台 = 系统通知（DSH/ZCode 走新原生通道 `shorekeeper/reply_notify`
+   = ReplyNotify.kt「Agent 回复完成」，VCP 复用 GuardService 既有
+   「回复提醒」通道，isForeground 抑制，天然不双份）。AG 在网页面内完成，
+   App 无回复流 → 不接入（如实边界）。总开关在设置页
+   （prefs `notify.replyCompleted.enabled`，默认开）。测试
+   app/test/completion_notify_test.dart：回放防误报/去抖/去重/开关/
+   前后台分流/VCP 不进 Dart 系统通知。
+
 ## 6. 需要用户补的事
 
 1. **关闭其他远控终端后复测 ZCode 配对**——本轮所有 `automation/*`、`off-peak-task`、
