@@ -4,8 +4,10 @@ import 'package:shorekeeper_core/shorekeeper_core.dart';
 import '../../design/effects.dart';
 import '../../design/tech_background.dart';
 import '../../design/tech_theme.dart';
+import '../../adapters/antigravity_adapter.dart';
 import '../../state/app_controller.dart';
 import '../portal_button.dart';
+import '../toast.dart';
 
 /// 全局设置 Shell —— 暗色科技蓝底；卡片式（凭据 / DSH 地址 / 守听桥 / 关于）。
 class SettingsShell extends StatelessWidget {
@@ -163,8 +165,8 @@ class _CredentialsCard extends StatelessWidget {
                   onPressed: () async {
                     await controller.forgetDsh();
                     if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('DSH 地址与凭据已清除')));
+                      SkToast.show(context,
+                          platform: 'DSH', message: '地址与凭据已清除');
                     }
                   },
                 ),
@@ -191,8 +193,7 @@ class _CredentialsCard extends StatelessWidget {
                     if (ok == true) {
                       await controller.wipeAllCredentials();
                       if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('已清除全部凭据')));
+                        SkToast.show(context, message: '已清除全部凭据');
                       }
                     }
                   },
@@ -232,8 +233,10 @@ class _DshEndpointCardState extends State<_DshEndpointCard> {
     final r = await widget.controller.connectDsh(_ctrl.text.trim());
     if (mounted) {
       setState(() => _busy = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(r.ok ? 'DSH 已连接（地址已记住）' : '连接失败：${r.error}')));
+      SkToast.show(context,
+          platform: 'DSH',
+          message: r.ok ? '已连接（地址已记住）' : '连接失败：${r.error}',
+          error: !r.ok);
     }
   }
 
@@ -305,8 +308,8 @@ class _GuardCardState extends State<_GuardCard> {
     await widget.controller.setBridgeUrlOverride(_urlCtrl.text);
     await widget.controller.setBridgeToken(_tokenCtrl.text);
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('桥地址已保存，守听服务已重启')));
+      SkToast.show(context,
+          platform: 'VCP', message: '桥地址已保存，守听服务已重启');
     }
   }
 
@@ -482,8 +485,10 @@ class _ZcodeConfigCardState extends State<_ZcodeConfigCard> {
     final r = await widget.controller.zcode.connectFromStoredConfig();
     if (mounted) {
       setState(() => _busy = false);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(r.ok ? 'ZCode 已连接（固定配置已记住）' : '连接失败：${r.error ?? '?'}')));
+      SkToast.show(context,
+          platform: 'ZCode',
+          message: r.ok ? '已连接（固定配置已记住）' : '连接失败：${r.error ?? '?'}',
+          error: !r.ok);
     }
   }
 
@@ -492,8 +497,7 @@ class _ZcodeConfigCardState extends State<_ZcodeConfigCard> {
     if (mounted) {
       _url.clear();
       _jwt.clear();
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('ZCode 固定配置已清除')));
+      SkToast.show(context, platform: 'ZCode', message: '固定配置已清除');
     }
   }
 
@@ -586,23 +590,29 @@ class _ConnectionPanel extends StatelessWidget {
                 _line(context, PlatformSkin.dsh, controller.dsh.status.value, () async {
                   final r = await controller.connectDshStored();
                   if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                        content: Text(r.ok ? 'DSH 已重连' : 'DSH 重连失败：${r.error}')));
+                    SkToast.show(context,
+                        platform: 'DSH',
+                        message: r.ok ? '已重连' : '重连失败：${r.error}',
+                        error: !r.ok);
                   }
                 }),
                 _line(context, PlatformSkin.zcode, controller.zcode.status.value, () async {
                   final r = await controller.zcode.connectWithStoredJwt();
                   if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                        content: Text(r.ok ? 'ZCode 已重连（JWT）' : 'ZCode 重连失败：${r.error}')));
+                    SkToast.show(context,
+                        platform: 'ZCode',
+                        message: r.ok ? '已重连（JWT）' : '重连失败：${r.error}',
+                        error: !r.ok);
                   }
                 }),
                 _line(context, PlatformSkin.ag, controller.antigravity.status.value, () async {
                   await controller.antigravity.restoreOnBoot();
                   final o = await controller.antigravity.probeInstance();
                   if (context.mounted) {
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(SnackBar(content: Text('AG 探针：${o.detail}')));
+                    SkToast.show(context,
+                        platform: 'AG',
+                        message: '探针：${o.detail}',
+                        error: o.state != AgPageState.ready);
                   }
                 }),
               ],

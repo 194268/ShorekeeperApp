@@ -13,6 +13,7 @@ import '../../vcp/vcp_bridge_client.dart';
 import '../mascot_media.dart';
 import '../mascots.dart';
 import '../portal_button.dart';
+import '../toast.dart';
 import '../widgets/glm_gauge.dart';
 
 /// 守岸人 · VCP 交流 —— 按「最初始只有 VCP 时」的视觉还原。
@@ -618,11 +619,10 @@ class _VcpShellState extends State<VcpShell> {
     await _editMessage(m, newText);
   }
 
+  /// 复测 #14 项 1：统一轻提示（顶部小胶囊、带「VCP：」标注；替换 SnackBar）。
   void _toast(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(msg), behavior: SnackBarBehavior.floating));
+    SkToast.show(context, platform: 'VCP', message: msg);
   }
 
   // ═══════════════ 输入栏（复测 #5：打断按钮移到此处） ═══════════════

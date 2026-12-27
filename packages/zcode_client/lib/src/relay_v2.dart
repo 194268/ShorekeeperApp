@@ -119,7 +119,8 @@ class RelayFailure {
   final String reason;
   final String? message;
 
-  /// 配对凭据失效 / 桌面端不在线 / 等待配对超时 —— 需要用户动作，不自动重连。
+  /// 严重失败类：凭据失效 / 桌面端不在线 / 等待配对超时。配对成功之后
+  /// 这类失败也会按 30s 周期慢速自愈（复测 #14 项 3），不再永久等用户。
   bool get terminal =>
       reason == 'invalid-mobile-connection' ||
       reason == 'session-not-found' ||
@@ -184,6 +185,24 @@ class ZcodeRelayV2Client {
   bool _userClosed = false;
   bool _wasPaired = false;
 
+  // ---- 复测 #14 项 3：连接稳定性 ----
+  /// 单飞连接标记：重连定时器 / KICKED 重试 / 前台恢复可能同时请求 connect，
+  /// 并发连接会开两条 socket、双心跳链（孤儿链永不可取消 → 查询帧风暴，
+  /// 服务端按协议违规 1002 断开甚至互踢）。
+  bool _connecting = false;
+
+  /// 连接进行中又收到重连请求 → 当前连接结束后补一次全新连接。
+  bool _reconnectAfter = false;
+
+  /// 连接代际：迟到的旧连接流程凭代际失效自毁。
+  int _connectEpoch = 0;
+
+  /// 心跳代际：旧心跳链（定时器引用被覆盖、无法 cancel 的孤儿链）自杀用。
+  int _hbGen = 0;
+
+  /// 未配对成功期间连续被踢次数（UI 呈现重试进度用）。
+  int _kickStreak = 0;
+
   String? deviceSid;
   String? terminalSid;
   RelayState state = RelayState.disconnected;
@@ -201,22 +220,39 @@ class ZcodeRelayV2Client {
   /// 本次连接生命周期内是否已完成过配对（区分首连与恢复）。
   bool get wasPaired => _wasPaired;
 
+  /// 当前连续被踢次数（重新配对成功即清零）。
+  int get kickRetries => _kickStreak;
+
   static int _nowMs() => DateTime.now().millisecondsSinceEpoch;
 
   void _log(String m) => onLog?.call(m);
 
   /// 连接：token → WS → auth_init → auth_ack。返回 auth_ack 或 error 帧。
+  ///
+  /// 复测 #14 项 3：**单飞**。已有连接流程在途时不并发开第二条——
+  /// 只标记 [_reconnectAfter]，由 finally 补一次全新连接；每个 await 点
+  /// 校验连接代际，迟到的旧流程自毁。
   Future<RelayFrame?> connect(String sid, {String? deviceName}) async {
+    if (_disposed) return null;
+    if (_connecting) {
+      _log('connect: 已有连接流程在途 → 结束后自动重连');
+      _reconnectAfter = true;
+      return null;
+    }
+    _connecting = true;
+    final epoch = ++_connectEpoch;
+    bool stale() => _disposed || epoch != _connectEpoch;
     deviceSid = sid;
     _userClosed = false;
     lastFailure = null;
     _setState(RelayState.connecting);
     try {
       final token = await tokenProvider.fetchToken(apiOrigin);
+      if (stale()) return null;
       final wsBase = apiOrigin.replaceFirst(RegExp('^http'), 'ws');
       final url = Uri.parse('$wsBase${ZcodeRelayV2.relayWsPath}?token=$token');
       final sock = await _socketFactory(url);
-      if (_disposed) {
+      if (stale()) {
         await sock.close();
         return null;
       }
@@ -232,6 +268,10 @@ class ZcodeRelayV2Client {
       final ack = await frames
           .firstWhere((f) => f.type == 'auth_ack' || f.type == 'error')
           .timeout(const Duration(seconds: 15));
+      if (stale()) {
+        await _detachSocket();
+        return null;
+      }
       if (ack.type == 'error') {
         _handleRelayError(ack);
         return ack;
@@ -241,13 +281,25 @@ class ZcodeRelayV2Client {
       _applyPairStatus(ack.pairStatus);
       return ack;
     } on RelayAuthRequired {
-      _setState(RelayState.authRequired);
+      if (!stale()) _setState(RelayState.authRequired);
       rethrow;
     } catch (e) {
       if (_disposed) return null;
       _log('connect failed: $e');
       _scheduleReconnect();
       rethrow;
+    } finally {
+      _connecting = false;
+      // 在途期间又有重连请求（resume / 看门狗 / KICKED 重试）→ 补一次全新连接
+      if (_reconnectAfter && !_disposed && !_userClosed) {
+        _reconnectAfter = false;
+        _reconnect?.cancel();
+        _reconnect = Timer(const Duration(milliseconds: 300), () {
+          if (deviceSid != null && !_disposed && !_userClosed) {
+            connect(deviceSid!).catchError((Object _) => null);
+          }
+        });
+      }
     }
   }
 
@@ -327,6 +379,7 @@ class ZcodeRelayV2Client {
       _waitingTimer?.cancel();
       _waitingTimer = null;
       _failures = 0;
+      _kickStreak = 0;
       _lastKickAt = null; // 复测 #12：重新配对成功即清踢出节流
       final rePair = _wasPaired;
       _wasPaired = true;
@@ -395,18 +448,37 @@ class ZcodeRelayV2Client {
       _fail(failure);
       return;
     }
+    // 断线期间排队的控制帧（陈旧 bootstrap/rpc-frame）不冲进重连后的新配对
+    _outboundQueue.clear();
     _scheduleReconnect();
   }
 
-  /// 终态失败：停掉一切定时器，等用户动作。
+  /// 终态失败：停掉一切定时器，呈现原因。
+  ///
+  /// 复测 #14 项 3：**配对成功后**的终态不再永久等用户——desktop-disconnected
+  /// （桌面端远控重启）/ session-expired（服务端会话回收）/ session-not-found
+  /// 等都可能自行恢复，30s 周期慢速重试（回前台 [resumeIfNeeded] 立即重试）。
+  /// 仅「从未配对过」的等待超时（invalid-mobile-connection）保持等用户动作
+  /// ——那通常意味着桌面端根本没开远控，重试无意义。
   void _fail(RelayFailure failure) {
     lastFailure = failure;
-    _log('terminal failure: $failure');
+    _log('failure: $failure');
     unawaited(_detachSocket());
     _reconnect?.cancel();
     _reconnect = null;
     _outboundQueue.clear();
     _setState(RelayState.failed);
+    final recoverable = _wasPaired &&
+        !_disposed &&
+        !_userClosed &&
+        failure.reason != 'invalid-mobile-connection';
+    if (recoverable) {
+      _reconnect = Timer(const Duration(seconds: 30), () {
+        if (deviceSid != null && !_disposed && !_userClosed) {
+          connect(deviceSid!).catchError((Object _) => null);
+        }
+      });
+    }
   }
 
   void _handleRelayError(RelayFrame frame) {
@@ -420,8 +492,12 @@ class ZcodeRelayV2Client {
       final now = DateTime.now();
       final last = _lastKickAt;
       _lastKickAt = now;
+      _kickStreak++;
       lastFailure = RelayFailure('session-conflict', message ?? 'KICKED');
       _stopTimers();
+      // 复测 #14 项 3：被踢期间的排队帧（陈旧的 bootstrap/rpc-frame）不得在
+      // 新配对建立时冲进桌面端——matched 的自动冲刷发生在 adapter 清队之前。
+      _outboundQueue.clear();
       unawaited(_detachSocket());
       _setState(RelayState.kicked);
       final rapid = last == null || now.difference(last).inMilliseconds >= 60000;
@@ -458,6 +534,9 @@ class ZcodeRelayV2Client {
 
   void _startHeartbeat() {
     _heartbeat?.cancel();
+    // 复测 #14 项 3：代际令牌——旧链的挂起定时器引用可能被新链覆盖（无法
+    // cancel），靠代际比对让孤儿链在下次触发时自灭，杜绝双链查询帧风暴。
+    final gen = ++_hbGen;
     void schedule() {
       var ms = ZcodeRelayV2.heartbeatBaseMs;
       if (heartbeatJitter) {
@@ -465,7 +544,7 @@ class ZcodeRelayV2Client {
         ms += _math.nextInt(jitter * 2 + 1) - jitter;
       }
       _heartbeat = Timer(Duration(milliseconds: ms), () {
-        if (_disposed || _userClosed) return;
+        if (_disposed || _userClosed || gen != _hbGen) return;
         if (state != RelayState.paired && state != RelayState.waitingPair) return;
         _send(jsonEncode({
           'type': 'pair_status_query',
@@ -538,6 +617,9 @@ class ZcodeRelayV2Client {
     _userClosed = true;
     _failures = 0;
     _wasPaired = false;
+    _kickStreak = 0;
+    _reconnectAfter = false;
+    _connectEpoch++; // 在途连接流程自毁
     _reconnect?.cancel();
     _reconnect = null;
     _outboundQueue.clear();
@@ -554,6 +636,12 @@ class ZcodeRelayV2Client {
   /// 用户主动断开（[_userClosed]）时不动作。
   void resumeIfNeeded() {
     if (_disposed || _userClosed || deviceSid == null) return;
+    if (_connecting) {
+      // 复测 #14 项 3：连接已在进行中 → 不并发第二条（单飞），结束后自动补连
+      _log('resume: 连接流程在途 → 结束后重连');
+      _reconnectAfter = true;
+      return;
+    }
     if (state == RelayState.paired) {
       final last = _lastInboundAt;
       final stale = last == null ||
@@ -593,8 +681,9 @@ enum RelayState {
   kicked,
   reconnecting,
 
-  /// 终态失败（[ZcodeRelayV2Client.lastFailure] 给出原因）：配对凭据失效 /
-  /// 桌面端不在线 / 等待配对超时 —— 不自动重连，需用户动作。
+  /// 严重失败（[ZcodeRelayV2Client.lastFailure] 给出原因）：配对凭据失效 /
+  /// 桌面端不在线 / 等待配对超时。配对过一次后按 30s 周期慢速自动重试
+  /// （复测 #14 项 3）；仅从未配对成功的等待超时需用户先开桌面端远控。
   failed,
 }
 

@@ -228,3 +228,70 @@
    方法名来自桌面 bundle 静态取证，UI 已带「精确阻塞文案 + 兜底」。
 2. **VCP 桥重启**（前轮遗留）以加载 `/api/delete`。
 3. AG 平台若要真机内操作，需要先在 PC 侧跑 agy-remote 同款伴生服务（协议契约 doc 14 §6）。
+
+## 5e. 第七轮真机复测（5 条，本轮收口）
+
+1. **App 局内提示框过大/占全屏/错误提示**——四个病灶一起修：
+   - 旧提示 = 底部浮动 `SnackBar`，长错误文案折多行能占掉小半屏 → 新建统一
+     **`SkToast`**（`app/lib/ui/toast.dart`）：顶部居中小胶囊，12px 字号、
+     ≤2 行、宽 ≤86% 屏、2.6s 自动收起、新提示替换旧提示不堆叠；
+   - **平台标注格式**：「DSH：回复完成」「ZCode：通道不可用」——平台名带
+     各自皮肤点缀色前缀，无平台的操作反馈（已复制等）不带前缀；
+   - **点按跳转**：回复完成横幅点按直达对应平台会话（复测 #13 已有）；
+     全局审批提示改走 SkToast（平台标注从按适配器订阅取——合并事件流
+     丢平台语境，`app_controller` 改为逐适配器订阅）+ 点按打开对应平台页；
+     ZCode 错误提示点按直达出错的会话；
+   - **错误提示（误报）**：ZCode `AgentErrorEvent` 的旧放行条件
+     `(sessionId == _active || _active == null)`——空对话视图里任何后台会话
+     的报错都会误弹；收窄为仅当前会话。
+   - 全部 SnackBar 调用点迁移：zcode/vcp/ag/settings shell + app_root 审批。
+   - 测试：`app/test/toast_test.dart`（平台前缀/点按回调/替换不堆叠/无前缀）。
+2. **ZCode 聊天框右侧「没用的按钮」**=「加入队列」钮（`playlist_add`）。
+   排队只在对局运行中有语义（等当前回合结束再发）；空闲会话排队 = 桌面端
+   永不 drain，消息石沉大海——正是「按了没反应」。改为**仅运行中显示**
+   （此时发送钮已让位给打断，排队是唯一入口，且 _QueueStripZ 可见可撤回），
+   空闲时收起。空对话视图原本就传 null（复测 #12 已移除死按钮）。
+3. **ZCode 波动后不能再连**（`need/zcode的波动报错.txt`，2026-12-27 17:21）：
+   relay closed 1002 → reconnecting → resume 立即重连 → waitingPair →
+   KICKED → connecting → waitingPair 后永远没有下一次配对。四个并发缺陷：
+   - **并发连接竞态**：重连定时器 / KICKED 重试 / 前台恢复可同时请求
+     `connect()`，并发开两条 socket + 双心跳链（旧链定时器引用被覆盖，
+     永不可 cancel → 查询帧风暴，服务端按协议违规 1002 断开甚至互踢）。
+     修复：**单飞连接**（`_connecting` + `_reconnectAfter`：在途时只标记，
+     finally 补一次全新连接）+ 连接代际（`_connectEpoch`，迟到的旧流程自毁）；
+   - **心跳孤儿链**：`_startHeartbeat` 重入时旧链无法取消 → 代际令牌
+     （`_hbGen`），孤儿链下次触发自灭；
+   - **KICKED 不清队**：被踢期间的排队帧（陈旧 bootstrap/rpc-frame）在
+     新配对 matched 时被自动冲刷进桌面端（冲刷发生在 adapter 清队之前）
+     → KICKED/断线路径一律先清队；
+   - **终态永久等用户**：配对过的链路收到 terminal 级失败（4010
+     desktop-disconnected / 4011 session-expired / 4004 session-not-found）
+     后 `_fail` 停止一切重连，用户不操作就永远死在这。修复：**wasPaired 后
+     30s 周期慢速自愈**（回前台 resumeIfNeeded 立即重试）；仅「从未配对成功」
+     的等待超时保持等用户（桌面端没开远控，重试无意义）。
+   - 呈现修正：kicked 不再标 `phase:failed`（旧 UI 文案「配对被占用」让用户
+     以为死透，实际 relay 正在自动重试）——改 `relay` 相位 + 重试次数可见
+     （`kickRetries`）；failed 态标注「30 秒后自动重试」。
+   - 测试：单飞不并发第二条（在途 resume 只标记、结束后补连）、被踢清队
+     （陈旧帧不冲进新配对 + 连踢计数清零）、配对后 4010 可自愈重连。
+4. **Antigravity / agy acp 使用说明**：调研落盘
+   [docs/phase0/16-antigravity-agy-acp-guide.md](16-antigravity-agy-acp-guide.md)
+   （agy acp / agy-remote / agy-acp 三者是什么、安装启动步骤、App 内化边界），
+   AG Shell 内新增「如何使用 Antigravity」说明卡（可展开：使用步骤 + 边界）。
+5. **逐平台逐功能点核对**（对照本文件 §1-§4 台账逐项复核代码接线）：
+   - **DSH**：会话（列表/筛选/归档/重命名/分叉 fork）/流式/工具卡/过程折叠/
+     插话打断（steer）/队列四操作（编辑/移除/插话/接着说）/审批/模型切换
+     （catalog efforts）/语音（听写）/插件/分享卡/定时任务/油表/搜索——全部有
+     代码接线（grep 实证 store 动作面：rename/archive/unarchive/fork/prompt
+     steer/queueEdit/queueRemove/queueSteer/selectModel/schedules）。文件上传
+     ⛔ 维持阻塞（引擎无移动端文件面）。
+   - **ZCode**：会话列表/流式行/执行卡片/排队（本轮改为运行中可见）/审批/
+     提问/模型+思考强度（thoughtLevels 夹正）/协作模式/子智能体/定时任务
+     （zcode-agent 终端面）/闲时（生命周期视图+取消）/额度/使用统计/多设备/
+     固定配置持久化/重连（本轮三重加固）——全部接线。附件上传 ⛔ 维持阻塞
+     （需活体配对实测 v4/attachment 三段式）。
+   - **AG**：连接器客户端/快捷操作台/探针/Custom Tabs 配对——接线在。
+     App 内操作 PC 进程 ⛔ 硬边界（本轮 doc 16 进一步展开）。
+   - **VCP**：交流/油表/守听（GuardService）/通知/桥配置（设置页）/图片
+     （代理+编码）/表情包/HTML/工具卡/长按菜单（复制/引用/编辑/删除/重发）
+     ——全部接线。定时任务 ⛔ 维持阻塞（上游桥无调度域）。

@@ -11,6 +11,7 @@ import '../../state/app_controller.dart';
 import '../mascot_media.dart';
 import '../mascots.dart';
 import '../portal_button.dart';
+import '../toast.dart';
 
 /// Antigravity 平台 Shell —— 「哈基米」Gemini 娘的星海工坊。
 ///
@@ -47,11 +48,10 @@ class _AgShellState extends State<AgShell> {
     super.dispose();
   }
 
+  /// 复测 #14 项 1：统一轻提示（顶部小胶囊、带「AG：」标注；替换 SnackBar）。
   void _toast(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(msg), behavior: SnackBarBehavior.floating));
+    SkToast.show(context, platform: 'AG', message: msg);
   }
 
   Future<void> _pair() async {
@@ -244,6 +244,9 @@ class _AgShellState extends State<AgShell> {
                 const SizedBox(height: 14),
                 // 复测 #11：连接器（App 内操作）——
                 _ConnectorCard(connector: _connector, onToast: _toast),
+                const SizedBox(height: 14),
+                // 复测 #14 项 4：agy acp / agy-remote / agy-acp 使用说明
+                const _AgyGuideCard(),
                 const SizedBox(height: 14),
                 // 为何必须外部 + App 内替代边界（复测 #11 的「明确说明」）
                 GlassPanel(
@@ -563,6 +566,73 @@ class _ConnectorCard extends StatelessWidget {
       _urlCaches.putIfAbsent(context, TextEditingController.new);
   TextEditingController _connTokenOf(BuildContext context) =>
       _tokenCaches.putIfAbsent(context, TextEditingController.new);
+}
+
+/// 复测 #14 项 4：Antigravity 使用说明卡（可展开）。
+/// 内容与 docs/phase0/16 同源：agy acp / agy-remote / agy-acp 三者是什么、
+/// 「在 App 内怎么用」的路线 A 步骤、可内化与必须 PC 侧的边界。
+class _AgyGuideCard extends StatelessWidget {
+  const _AgyGuideCard();
+
+  @override
+  Widget build(BuildContext context) {
+    const skin = PlatformSkin.ag;
+    return GlassPanel(
+      tint: skin.accent,
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.map_rounded, size: 15, color: skin.accent),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text('如何使用 Antigravity（agy）',
+                    style: TextStyle(
+                        color: Tech.ink,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'agy acp —— 官方 CLI 子命令：ACP v1 stdio 服务器（JSON-RPC over '
+            'stdin/stdout，不是网络服务），给编辑器（Zed 等）以子进程拉起；\n'
+            'agy-remote —— 自托管加密移动 PWA：把手机桥接到本机 agy 终端会话'
+            '（PTY/tmux 镜像 + AES-256-GCM WebSocket + 审批推送 + Shift+Tab '
+            '模式切换）；agy-acp —— 第三方 ACP v1 适配器（pipx install '
+            'agy-acp），包一层已认证的 agy 给任意 ACP 客户端。',
+            style: TextStyle(color: Tech.inkDim, fontSize: 11.5, height: 1.55),
+          ),
+          const SizedBox(height: 10),
+          const Text('在守岸人 App 里用（路线 A）',
+              style: TextStyle(
+                  color: Tech.ink, fontSize: 12.5, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 6),
+          const Text(
+            '① PC：安装 Antigravity CLI 并登录 —— '
+            'curl -fsSL https://antigravity.google/cli/install.sh | bash，'
+            '然后 agy login；\n'
+            '② PC：启动守岸人连接器（它 spawn「agy acp」，把 ACP 事件翻成'
+            ' WebSocket 帧，启动时生成 token）；\n'
+            '③ 手机：上方「连接器」卡填 ws://<tailscale-ip>:9471/agy + token →'
+            ' 连接 → 会话列表 / 流式回复 / 审批卡直接在 App 内操作。',
+            style: TextStyle(color: Tech.inkDim, fontSize: 11.5, height: 1.55),
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            '边界：审批转发 / 会话状态 / 执行模式 / 加密传输这四项 App 都能'
+            '内化（agy-remote 有成熟先例）；但 agy 二进制、tmux/PTY、本地数据'
+            '只存在于 PC——**必须先在 PC 侧跑连接器或 agy-remote**'
+            '（详见 docs/phase0/16）。',
+            style: TextStyle(color: Tech.inkDim, fontSize: 11.5, height: 1.55),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _AgyApprovalTile extends StatelessWidget {

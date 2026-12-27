@@ -556,11 +556,16 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
           _downgradeTimer?.cancel();
           _downgradeTimer = null;
           _resetBridge();
-          _phase('failed', '配对被其他终端占用');
+          // 复测 #14 项 3：被踢不是终态——relay 正按阶梯自动重试（首次
+          // 2-5s，连踢转 30s 周期，占用方退出后自愈）。旧实现标 failed +
+          // disconnected，「phase: failed 配对被其他终端占用」让用户以为
+          // 已经死透；现在按「自动重试中」呈现，重试次数可见。
+          final kicks = _relay?.kickRetries ?? 1;
+          _phase('relay', '配对被其他终端占用，自动重试中（第 $kicks 次）');
           _setStatus(cur.copyWith(
-              link: LinkState.disconnected,
+              link: LinkState.connecting,
               clearDetail: true,
-              detail: '配对被其他终端占用（同一配对同时只允许一个手机/网页终端在线）——关闭其他远控页面后会自动重试'));
+              detail: '配对被其他终端占用——关闭其他远控页面后自动重试（每30s）'));
         case RelayState.authRequired:
           _downgradeTimer?.cancel();
           _downgradeTimer = null;
@@ -576,11 +581,16 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
           _downgradeTimer = null;
           _resetBridge();
           final f = _relay?.lastFailure;
-          _phase('failed', f?.message ?? '连接失败');
+          // 复测 #14 项 3：配对过的链路在 failed 后由 relay 以 30s 周期
+          // 慢速自愈（回前台立即重试）——呈现上说明这一点；仅「从未配对
+          // 成功」的等待超时（invalid-mobile-connection）真正等用户动作。
+          final autoRetry = _relay?.wasPaired ?? false;
+          final msg = f?.message ?? '连接失败';
+          _phase('failed', msg);
           _setStatus(cur.copyWith(
-              link: LinkState.disconnected,
+              link: autoRetry ? LinkState.connecting : LinkState.disconnected,
               clearDetail: true,
-              detail: f?.message ?? '连接失败'));
+              detail: autoRetry ? '$msg——30 秒后自动重试（回前台立即重试）' : msg));
         case RelayState.disconnected:
           _downgradeTimer?.cancel();
           _downgradeTimer = null;

@@ -39,7 +39,9 @@ class AppController extends ChangeNotifier {
   List<PairedDevice> _devices = [];
   List<AgentSessionSummary> _sessions = [];
   bool _loadingSessions = false;
-  String? _snackbar;
+
+  /// 全局轻提示（复测 #14 项 1：带平台标注，AppRoot 顶部胶囊展示）。
+  ({String text, String platform})? _snackbar;
   String? _bridgeUrlOverride;
   String? _bridgeToken;
 
@@ -53,7 +55,9 @@ class AppController extends ChangeNotifier {
   List<PairedDevice> get devices => _devices;
   List<AgentSessionSummary> get sessions => _sessions;
   bool get loadingSessions => _loadingSessions;
-  String? get snackbar => _snackbar;
+
+  /// 待展示的全局提示（text + 平台标注）。
+  ({String text, String platform})? get snackbar => _snackbar;
   bool get vaultAvailable => true;
   String? get bridgeUrlOverride => _bridgeUrlOverride;
 
@@ -75,7 +79,7 @@ class AppController extends ChangeNotifier {
   /// 桥鉴权 token（skweb.config.json token 非空时需要；加密存储）。
   String? get bridgeToken => _bridgeToken;
 
-  StreamSubscription<AgentEvent>? _eventSub;
+  final List<StreamSubscription<AgentEvent>> _eventSubs = [];
   StreamSubscription<GuardEvent>? _guardSub;
   SharedPreferences? _prefs;
 
@@ -95,14 +99,23 @@ class AppController extends ChangeNotifier {
     registry.register(antigravity);
     // AG 主路径：Custom Tabs 外部浏览器（原生 launchCustomTab 通道）
     antigravity.customTabsLauncher = _launchCustomTabs;
-    _eventSub = registry.events.listen((e) {
-      if (e is ApprovalRequestEvent) {
-        _snackbar = '审批请求：${e.title}';
-        notifyListeners();
-      } else if (e is SessionStateEvent) {
-        refreshSessions();
-      }
-    });
+    // 复测 #14 项 1：合并流丢平台语境 → 改按适配器逐一订阅，
+    // 审批提示才能带上「DSH：」「ZCode：」平台标注。
+    for (final adapter in registry.adapters) {
+      final label = switch (adapter.platform) {
+        AgentPlatform.dsh => 'DSH',
+        AgentPlatform.zcode => 'ZCode',
+        AgentPlatform.antigravity => 'AG',
+      };
+      _eventSubs.add(adapter.events.listen((e) {
+        if (e is ApprovalRequestEvent) {
+          _snackbar = (text: '审批请求：${e.title}', platform: label);
+          notifyListeners();
+        } else if (e is SessionStateEvent) {
+          refreshSessions();
+        }
+      }));
+    }
     // legacy KeepAliveService 迁移：chat-end 事件 → 刷新会话列表 + 回复完成提醒
     _guardSub = guard.events.listen((e) {
       if (e.type == 'chat-end') {
@@ -302,7 +315,10 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     approvalNotify.stop();
-    _eventSub?.cancel();
+    for (final s in _eventSubs) {
+      s.cancel();
+    }
+    _eventSubs.clear();
     _guardSub?.cancel();
     guard.dispose();
     registry.dispose();

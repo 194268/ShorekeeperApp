@@ -16,6 +16,7 @@ import '../../state/app_controller.dart';
 import '../mascot_media.dart';
 import '../mascots.dart';
 import '../portal_button.dart';
+import '../toast.dart';
 
 /// ZCode 平台 Shell —— 「黑猫狐狸娘」GLM 娘的墨黑领域。
 ///
@@ -52,9 +53,18 @@ class _ZcodeShellState extends State<ZcodeShell> {
     _sub = zc.events.listen((e) {
       if (!mounted) return;
       // 复测 #12：会话打开/订阅失败不再静默（「点会话没反应」的直接来源）。
-      // 只对当前打开的会话弹（后台会话重订阅失败不骚扰）。
-      if (e is AgentErrorEvent && (e.sessionId == _active || _active == null)) {
-        _toast(e.message);
+      // 复测 #14 项 1：只对**当前打开的会话**弹（旧条件 `_active == null`
+      // 也放行——空对话视图里任何后台会话的报错都会误弹「错误提示」）。
+      // 提示带平台标注且可点按：点按直达出错的会话。
+      if (e is AgentErrorEvent && e.sessionId == _active) {
+        _toast(e.message,
+            error: true,
+            onTap: e.sessionId.isNotEmpty && e.sessionId != _active
+                ? () {
+                    setState(() => _active = e.sessionId);
+                    zc.openSession(e.sessionId);
+                  }
+                : null);
         return;
       }
       setState(() {});
@@ -67,11 +77,11 @@ class _ZcodeShellState extends State<ZcodeShell> {
     super.dispose();
   }
 
-  void _toast(String msg) {
+  /// 复测 #14 项 1：统一轻提示（顶部小胶囊、带「ZCode：」平台标注、
+  /// 点按可跳转；替换旧的浮动 SnackBar——长文案曾折成多行占掉半屏）。
+  void _toast(String msg, {bool error = false, VoidCallback? onTap}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(msg), behavior: SnackBarBehavior.floating));
+    SkToast.show(context, platform: 'ZCode', message: msg, error: error, onTap: onTap);
   }
 
   @override
@@ -1127,18 +1137,25 @@ class _V4ChatViewState extends State<_V4ChatView> {
         _InputBarZ(
           controller: _input,
           onSend: _send,
-          onQueue: () async {
-            final t = _input.text.trim();
-            if (t.isEmpty) return;
-            _input.clear();
-            try {
-              await zc.queueMessage(widget.sessionId, t);
-              widget.onToast('已加入队列（桌面端空闲时自动发送）');
-            } catch (e) {
-              widget.onToast('排队失败：$e');
-              _input.text = t;
-            }
-          },
+          // 复测 #14 项 2：「聊天框右边没用的按钮」排查结论 = 「加入队列」钮。
+          // 排队只在对局运行中有语义（等当前回合结束再发）；空闲会话排队
+          // = 桌面端永远不 drain，消息石沉大海——正是「按了没反应」的来源。
+          // 现改为**仅运行中**出现（此时发送钮让位给打断，排队是唯一入口，
+          // 且 _QueueStripZ 可见可撤回）；空闲时收起，输入后直接发送。
+          onQueue: _running
+              ? () async {
+                  final t = _input.text.trim();
+                  if (t.isEmpty) return;
+                  _input.clear();
+                  try {
+                    await zc.queueMessage(widget.sessionId, t);
+                    widget.onToast('已加入队列（当前回合结束后自动发送）');
+                  } catch (e) {
+                    widget.onToast('排队失败：$e');
+                    _input.text = t;
+                  }
+                }
+              : null,
           // 复测 #12：打断失败必须可见（旧实现静默吞掉，按钮像坏的）
           onInterrupt: () async {
             try {
@@ -1147,11 +1164,14 @@ class _V4ChatViewState extends State<_V4ChatView> {
               widget.onToast('打断失败：$e');
             }
           },
-          running: state?.control?['phase'] == 'running',
+          running: _running,
         ),
       ],
     );
   }
+
+  /// 会话是否运行中（队列按钮可见性与此处同源）。
+  bool get _running => zc.v4StateOf(widget.sessionId)?.control?['phase'] == 'running';
 
   List<Map<String, dynamic>> _queueEntries(ZcodeV4SessionState? state) {
     final q = state?.queue;
