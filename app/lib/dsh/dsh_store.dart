@@ -1136,9 +1136,13 @@ class DshStore extends ChangeNotifier {
       }, ok: '已终止后台任务', fail: '终止失败');
 
   /// 上传附件 → 成功返回服务端回执（含 receiptId，prompt 时作为 file 块引用）。
+  /// receiptId 绑定**接收 Agent 作用域**——必须以将要 prompt 的活跃会话
+  /// 作为上传目标（engine：`fileUploads/upload` 的 agentId 即该会话）。
   Future<Map<String, dynamic>?> uploadFile(String name, Uint8List bytes) async {
     try {
-      return await _need().uploadFile(bytes, name: name);
+      final id = active;
+      if (id == null) throw StateError('未打开对话（附件必须绑定会话上传）');
+      return await _need().uploadFile(bytes, sessionId: id, name: name);
     } catch (e) {
       _notify('上传失败：$e');
       return null;

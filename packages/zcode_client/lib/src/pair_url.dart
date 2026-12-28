@@ -124,11 +124,16 @@ class ZcodeRelayV2 {
     'DEVICE_OFFLINE',
   ];
 
-  /// 心跳基频 5s ± 20% 抖动（asar `getWebRemoteControlHeartbeatDelayMs`）。
+  /// 心跳基频 5s ± 1s 抖动（契约：5 秒 ±1 秒 jitter；asar
+  /// `getWebRemoteControlHeartbeatDelayMs` 同值）。
   static const heartbeatBaseMs = 5000;
 
-  /// 重连退避：1s×2ⁿ 上限 30s，jitter 0.2（asar `WebRemoteControlV2RetryPolicy`）；
-  /// KICKED 后 2s+rand(3s) 且 60s 内只踢一次。
+  /// 独立 ACK watchdog：15s 无任何入站帧 → 判定失联（契约值）。
+  static const ackWatchdog = Duration(seconds: 15);
+
+  /// 重连退避：1s×2ⁿ 上限 30s，jitter ±20%（契约 + asar
+  /// `WebRemoteControlV2RetryPolicy`）；auth_ack 后清零。
+  /// KICKED：首次 2s+rand(3s) 换 token 重连一次，60s 内再踢即停。
   static const reconnectInitialMs = 1000;
   static const reconnectMaxMs = 30000;
 }

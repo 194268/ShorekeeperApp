@@ -89,6 +89,43 @@ class DshRpc {
     }
   }
 
+  /// 原始字节 POST（file-upload 二进制路由 `POST /api/session/uploadFileBinary`
+  /// 专用；engine `client.js` 同款 octet-stream + cookie）。返回
+  /// `(statusCode, 解码后的 JSON body 或 null)`。默认超时 10 分钟
+  /// （引擎对该路由放宽的传输超时）。
+  Future<(int, Map<String, dynamic>?)> postRaw(
+    String path,
+    List<int> bytes, {
+    Duration timeout = const Duration(minutes: 10),
+  }) async {
+    final uri = baseUrl.resolve(path);
+    final req = http.Request('POST', uri)
+      ..headers['content-type'] = 'application/octet-stream'
+      ..bodyBytes = bytes;
+    if (cookieHeader != null) req.headers['cookie'] = cookieHeader!;
+    try {
+      final resp = await _client.send(req).timeout(timeout);
+      final bodyBytes = await resp.stream.toBytes().timeout(timeout);
+      final text = utf8.decode(bodyBytes, allowMalformed: true);
+      Object? decoded;
+      if (text.isNotEmpty) {
+        try {
+          decoded = jsonDecode(text);
+        } on FormatException {
+          decoded = null;
+        }
+      }
+      return (resp.statusCode, decoded is Map<String, dynamic> ? decoded : null);
+    } on TimeoutException {
+      throw DshRpcException('timeout for binary upload', code: 'timeout');
+    } on FormatException catch (e) {
+      throw DshRpcException('bad JSON for binary upload: $e', code: 'transport');
+    } on http.ClientException catch (e) {
+      throw DshRpcException('network failure for binary upload: ${e.message}',
+          code: 'network');
+    }
+  }
+
   DshRpcResult _parse(String raw, String rpcId, String endpoint) {
     final decoded = jsonDecode(raw);
     if (decoded is! Map<String, dynamic>) {

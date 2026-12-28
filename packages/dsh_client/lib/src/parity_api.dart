@@ -341,12 +341,56 @@ extension DshParityApi on DshClient {
 
   // ------------------------------------------------------------ 上传/引用
 
-  /// `fileUploads/upload`：request{data(base64), name?} → {receiptId, file{…}}。
-  /// receiptId 用于 session/prompt 的 `{type:"file", receiptId}` 块。
-  Future<Map<String, dynamic>> uploadFile(Uint8List bytes, {String? name}) => _obj(
-        'fileUploads/upload',
-        {'request': {'data': base64Encode(bytes), if (name != null) 'name': name}},
+  /// 上传文件 → `{receiptId, file{attachmentId, name, bytes}}`；
+  /// receiptId 用于 session/prompt 的 `{type:"file", receiptId}` 块，
+  /// **只在接收 Agent（= [sessionId]）作用域内可引用**（engine typert desc）。
+  ///
+  /// 双路由（引擎 `client.js` `upload()` 同款；doc 13 前轮「引擎无移动端文件面」
+  /// 结论作废——文件面一直在，断点是参数没接对）：
+  /// ① 二进制 `POST /api/session/uploadFileBinary?sessionId=…&name=…`
+  ///    （octet-stream，传输超时放宽 10 分钟，无 base64 膨胀）；
+  /// ② 回退内联 `fileUploads/upload` —— args **必带 `agentId`**：
+  ///    typert `scope{context:'agent', wire:'agentId'}`，首参 agent 走
+  ///    `source:'lookup'`（不进 JSON schema），网关 `assertExactArguments`
+  ///    把它计入 expected 且不在 acceptsMissing —— 缺失即
+  ///    `gateway/arguments-invalid: missing "agentId"`（与 commands/execute
+  ///    第七轮实证同款；官方客户端也是 `fileUploads.upload(sessionId, {data})`）。
+  Future<Map<String, dynamic>> uploadFile(Uint8List bytes,
+      {required String sessionId, String? name}) async {
+    final q = StringBuffer('?sessionId=')
+      ..write(Uri.encodeQueryComponent(sessionId));
+    if (name != null && name.isNotEmpty) {
+      q.write('&name=${Uri.encodeQueryComponent(name)}');
+    }
+    final (status, j) =
+        await rpc.postRaw('/api/session/uploadFileBinary$q', bytes);
+    if (status == 200 && j != null) {
+      if (j['ok'] == true) {
+        final v = j['value'];
+        if (v is Map<String, dynamic>) return v;
+        throw DshRpcException('upload route returned invalid receipt',
+            code: 'transport');
+      }
+      // 二进制路由权威应答的业务错误（如超大/无权限）——不再回退重试。
+      final err = j['error'];
+      final em = err is Map<String, dynamic> ? err : const <String, dynamic>{};
+      throw DshRpcException(
+        em['message']?.toString() ?? 'upload rejected',
+        code: em['code']?.toString(),
+        details: err,
       );
+    }
+    // 非 200（老引擎未挂载该路由 404 等）→ 内联回退。
+    final r = await rpc.call('fileUploads/upload', {
+      'agentId': sessionId,
+      'request': {'data': base64Encode(bytes), if (name != null) 'name': name},
+    });
+    if (!r.ok) {
+      throw DshRpcException(r.message ?? 'fileUploads/upload rejected',
+          code: r.code, details: r.error);
+    }
+    return (r.value as Map<String, dynamic>);
+  }
 
   /// `fileReferences/list`：query → [{path, kind:"file"|"directory"}]（@ 文件引用补全）。
   Future<List<dynamic>> fileReferences(String query) =>

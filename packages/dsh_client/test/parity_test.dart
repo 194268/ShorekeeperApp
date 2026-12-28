@@ -177,15 +177,66 @@ void main() {
       expect(a.containsKey('providerId'), isFalse);
     });
 
-    test('fileUploads/upload → receiptId；fileBlock 引用', () async {
-      reply = {'receiptId': 'rc-1', 'file': {'name': 'a.txt'}};
-      final c = mk(envelopeClient());
-      final r = await c.uploadFile(Uint8List.fromList([9]), name: 'a.txt');
+    test('上传双路由：binary 200 → receiptId；fileBlock 引用', () async {
+      final c = mk(MockClient((req) async {
+        if (req.url.path == '/api/session/uploadFileBinary') {
+          // 引擎 client.js upload() 同款：query 带 sessionId(+name)，octet-stream 原始字节。
+          expect(req.url.queryParameters['sessionId'], 's1');
+          expect(req.url.queryParameters['name'], 'a.txt');
+          expect(req.headers['content-type'], 'application/octet-stream');
+          expect(req.bodyBytes, [9]);
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({
+              'ok': true,
+              'value': {
+                'receiptId': 'rc-1',
+                'file': {'attachmentId': 'att-1', 'name': 'a.txt', 'bytes': 1},
+              },
+            })),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        fail('binary 200 时不应回退内联 fileUploads/upload');
+      }));
+      final r = await c.uploadFile(Uint8List.fromList([9]),
+          sessionId: 's1', name: 'a.txt');
       expect(r['receiptId'], 'rc-1');
-      final a = argsOf('fileUploads/upload')['request'] as Map<String, dynamic>;
-      expect(a['data'], base64Encode([9]));
-      expect(a['name'], 'a.txt');
       expect(DshParityApi.fileBlock('rc-1'), {'type': 'file', 'receiptId': 'rc-1'});
+    });
+
+    test('上传回退：binary 404 → fileUploads/upload 内联（args 必带 agentId）', () async {
+      Map<String, dynamic>? rpcBody;
+      final c = mk(MockClient((req) async {
+        if (req.url.path == '/api/session/uploadFileBinary') {
+          return http.Response('not found', 404);
+        }
+        rpcBody = jsonDecode(utf8.decode(req.bodyBytes)) as Map<String, dynamic>;
+        return http.Response.bytes(
+          utf8.encode(jsonEncode({
+            'type': 'server-response',
+            'rpcId': rpcBody!['rpcId'],
+            'result': {
+              'ok': true,
+              'value': {
+                'receiptId': 'rc-2',
+                'file': {'attachmentId': 'a2', 'name': 'b.bin', 'bytes': 1},
+              },
+            },
+          })),
+          200,
+        );
+      }));
+      final r = await c.uploadFile(Uint8List.fromList([9]),
+          sessionId: 's1', name: 'b.bin');
+      expect(r['receiptId'], 'rc-2');
+      // 网关 assertExactArguments 强校验 lookup 参数（typert schema 不列）——
+      // 缺 agentId 即 gateway/arguments-invalid（复测 #16 根因）。
+      final a =
+          (rpcBody!['payload'] as Map<String, dynamic>)['args'] as Map<String, dynamic>;
+      expect(a['agentId'], 's1');
+      expect((a['request'] as Map)['data'], base64Encode([9]));
+      expect((a['request'] as Map)['name'], 'b.bin');
     });
 
     test('复测 #12 活体实证：commands/execute 必带 agentId（网关校验缺失即拒）', () async {

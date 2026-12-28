@@ -22,7 +22,7 @@ class _CodedSocket extends ScriptedSocket implements RelaySocketCloseInfo {
 }
 
 void main() {
-  test('auth_init → auth_ack(matched) 握手 + 心跳帧形状', () async {
+  test('auth_init → auth_ack(matched) 握手 + 心跳帧形状（契约字段集）', () async {
     ScriptedSocket? captured;
     final relay = ZcodeRelayV2Client(
       apiOrigin: 'https://relay.test',
@@ -31,9 +31,12 @@ void main() {
         expect(url.host, 'relay.test');
         expect(url.path, ZcodeRelayV2.relayWsPath);
         expect(url.queryParameters['token'], 'A' * 21 + 'g');
+        expect(url.queryParameters['mid'], 'MID-42',
+            reason: '契约：WS 入口必须带 &mid=');
         return captured = ScriptedSocket();
       },
     );
+    relay.deviceMid = 'MID-42';
 
     final connectF = relay.connect('SID123', deviceName: 'test-phone');
     // 让出事件循环：connect 首个 await（token fetch）需 microtask 续跑
@@ -42,12 +45,16 @@ void main() {
     while (captured!.sent.isEmpty && sw.elapsedMilliseconds < 2000) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
-    // auth_init 帧形状（asar strict schema）
+    // auth_init 帧形状（契约：只带 device_sid、可选 meta、可选 client_ts 秒级）
     final init = jsonDecode(captured!.sent.first) as Map<String, dynamic>;
     expect(init['type'], 'auth_init');
     expect(init['device_sid'], 'SID123');
     expect((init['meta'] as Map)['platform'], 'android');
-    expect(init['client_ts'], isA<int>());
+    expect(init.containsKey('role'), isFalse, reason: '契约：auth_init 不带 role');
+    expect(init['client_ts'], lessThan(100000000000),
+        reason: '契约：client_ts 为秒级（毫秒会被拒收）');
+    expect(relay.state, RelayState.authenticating,
+        reason: '配对状态机：connecting → authenticating → waiting/matched');
 
     // 服务端 ack
     captured!.pushJson({
@@ -62,12 +69,47 @@ void main() {
     expect(relay.state, RelayState.paired);
     expect(relay.terminalSid, 'TSID9');
 
-    // 出站 data 帧 → {type:"data", payload:{...}, client_ts}
+    // 出站 data 帧 → {type:"data", payload:{...}, client_ts 秒级}
     relay.sendData({'zcode_type': 'workspace-list-request', 'requestId': 'r1'});
     final dataFrame = jsonDecode(captured!.sent.last) as Map<String, dynamic>;
     expect(dataFrame['type'], 'data');
     expect((dataFrame['payload'] as Map)['zcode_type'], 'workspace-list-request');
+    expect((dataFrame['client_ts'] as int), lessThan(100000000000));
 
+    await relay.dispose();
+  });
+
+  test('契约：心跳 pair_status_query 不带 device_sid', () async {
+    ScriptedSocket? captured;
+    final relay = ZcodeRelayV2Client(
+      apiOrigin: 'https://relay.test',
+      tokenProvider: _FakeTokenProvider(),
+      heartbeatJitter: false, // 固定 5s，首个心跳尽快可断言
+      socketFactory: (url) async => captured = ScriptedSocket(),
+    );
+    final connectF = relay.connect('HB1');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final sw = Stopwatch()..start();
+    while (captured!.sent.isEmpty && sw.elapsedMilliseconds < 2000) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    captured!.pushJson({'type': 'auth_ack', 'pair_status': 'waiting'});
+    await connectF.timeout(const Duration(seconds: 3));
+    // 心跳基频 5s —— 等 5.5s 内第一个 pair_status_query
+    final sw2 = Stopwatch()..start();
+    Map<String, dynamic>? hb;
+    while (sw2.elapsedMilliseconds < 6000) {
+      for (final raw in captured!.sent) {
+        final j = jsonDecode(raw) as Map<String, dynamic>;
+        if (j['type'] == 'pair_status_query') hb = j;
+      }
+      if (hb != null) break;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    expect(hb, isNotNull, reason: '5s 心跳必须发出 pair_status_query');
+    expect(hb!.containsKey('device_sid'), isFalse,
+        reason: '契约：pair_status_query 不带 device_sid');
+    expect(hb['client_ts'], lessThan(100000000000));
     await relay.dispose();
   });
 
@@ -93,6 +135,63 @@ void main() {
     expect(f!.type, 'error');
     expect(relay.state, RelayState.kicked);
     await relay.dispose();
+  });
+
+  test('契约：KICKED 有界重试——首次排 2~5s 重试，60s 内再踢即停（不排定时器）', () async {
+    var created = 0;
+    ScriptedSocket? captured;
+    final relay = ZcodeRelayV2Client(
+      apiOrigin: 'https://relay.test',
+      tokenProvider: _FakeTokenProvider(),
+      socketFactory: (url) async {
+        created++;
+        return captured = ScriptedSocket();
+      },
+    );
+    final connectF1 = relay.connect('KB1');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final sw = Stopwatch()..start();
+    while (captured!.sent.isEmpty && sw.elapsedMilliseconds < 2000) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    // 第一次被踢 → 2~5s 自动重试排定
+    captured!.pushJson({'type': 'error', 'code': 'KICKED', 'message': 'x'});
+    await connectF1.timeout(const Duration(seconds: 3));
+    expect(relay.state, RelayState.kicked);
+    expect(relay.kickRetries, 1);
+    expect(relay.kickAutoRetryScheduled, isTrue,
+        reason: '首次 KICKED：契约要求 2~5s 随机延迟后换 token 重连一次');
+    // 让自动重试真正跑起来（2~5s 窗口）→ 第二条连接建立
+    final sw2 = Stopwatch()..start();
+    while (created < 2 && sw2.elapsedMilliseconds < 6000) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    expect(created, 2, reason: '首次被踢必须自动重试一次');
+    // 第二次被踢（60s 窗口内）→ 停止自动重连：不再排定时器
+    final sw3 = Stopwatch()..start();
+    while (captured!.sent.isEmpty && sw3.elapsedMilliseconds < 2000) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    final connectF2 = relay.frames
+        .firstWhere((f) => f.type == 'error')
+        .timeout(const Duration(seconds: 3));
+    captured!.pushJson({'type': 'error', 'code': 'KICKED', 'message': 'y'});
+    await connectF2;
+    expect(relay.state, RelayState.kicked);
+    expect(relay.kickRetries, 2);
+    expect(relay.kickAutoRetryScheduled, isFalse,
+        reason: '契约：60s 内再次收到 KICKED → 停止自动重连，transport 置 kicked');
+    // 5.5s（超过重试上限窗口）内不得再建新 socket
+    await Future<void>.delayed(const Duration(milliseconds: 5500));
+    expect(created, 2, reason: '重复被踢后必须停止自动重连');
+    await relay.dispose();
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('契约常量：watchdog 15s / 心跳 5s / 退避 1s→30s', () {
+    expect(ZcodeRelayV2.ackWatchdog, const Duration(seconds: 15));
+    expect(ZcodeRelayV2.heartbeatBaseMs, 5000);
+    expect(ZcodeRelayV2.reconnectInitialMs, 1000);
+    expect(ZcodeRelayV2.reconnectMaxMs, 30000);
   });
 
   test('AUTH_FAILED → authRequired 状态', () async {

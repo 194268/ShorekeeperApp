@@ -228,7 +228,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     }
     final sid = await _vault?.readSecret('zcode/${_activeDeviceId ?? ''}', 'sid');
     if (sid == null) return const AuthResult(false, error: '无已配对设备凭据');
-    return _connectRelay(sid);
+    return _connectRelay(sid, mid: await _storedMid());
   }
 
   // ---- 设置固定持久化（复测需求：URL 与 JWT 像 DSH 一样在设置里固定）----
@@ -302,7 +302,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
         detail: '配对 URL 已解析（V${pair.version}），正在连接 relay…'));
     await _persistDevice(pair, setActive: true);
     final sid = pair.sid;
-    final r = await _connectRelay(sid);
+    final r = await _connectRelay(sid, mid: pair.mid);
     if (r.ok) {
       _devicesRefresh();
     }
@@ -316,10 +316,12 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
 
   /// relay 连接。配对后的引导（bootstrap → bridge → 握手 → 列表）由
   /// `_wireRelay` 的状态监听在**进入 paired 时**触发，并带重试。
-  Future<AuthResult> _connectRelay(String sid) async {
+  /// [mid] = 配对 URL 的设备 mid（WS 入口 `&mid=` 契约参数）。
+  Future<AuthResult> _connectRelay(String sid, {String? mid}) async {
     _lastSid = sid;
     try {
       final relay = _relayOf();
+      relay.deviceMid = mid ?? await _storedMid();
       if (_terminalClientSessionId.isEmpty) _terminalClientSessionId = _newId('term');
       _wireRelay(relay);
       final ack = await relay.connect(sid, deviceName: 'shorekeeper');
@@ -398,7 +400,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
         auth: AuthState.authenticating,
         link: LinkState.connecting,
         detail: '正在静默恢复 ZCode 配对…'));
-    final r = await _connectRelay(sid);
+    final r = await _connectRelay(sid, mid: await vault.readSecret(ns, 'mid'));
     if (!r.ok) {
       // 保持 expired 状态与提示（不抛）
       _logLine('restore: ${r.error}');
@@ -419,6 +421,10 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   /// 最近一次 relay 连接的配对 sid（前台恢复自愈用）。
   String? _lastSid;
 
+  /// 设备命名空间里的配对 mid（restore/resume 路径用；登录路径直接带 PairUrl.mid）。
+  Future<String?> _storedMid() async =>
+      await _vault?.readSecret('zcode/${_activeDeviceId ?? ''}', 'mid');
+
   /// 复测 #12 —— 前台恢复入口（AppRoot 生命周期 resumed 时调用）：
   /// 「切出 App 再回来连不上」的根因 = 后台期间 socket 被系统挂断后，
   /// relay 状态机停在 terminal failed / kicked，旧实现永不自愈。
@@ -432,7 +438,9 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
         final sid = _lastSid ??
             await _vault?.readSecret(
                 'zcode/${_activeDeviceId ?? ''}', 'sid');
-        if (sid != null && sid.isNotEmpty) await _connectRelay(sid);
+        if (sid != null && sid.isNotEmpty) {
+          await _connectRelay(sid, mid: await _storedMid());
+        }
       }
       return;
     }
@@ -532,6 +540,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
         case RelayState.waitingPair:
         case RelayState.reconnecting:
         case RelayState.connecting:
+        case RelayState.authenticating:
           if (cur.link != LinkState.connected) {
             _setStatus(cur.copyWith(
                 link: LinkState.connecting,
@@ -556,16 +565,20 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
           _downgradeTimer?.cancel();
           _downgradeTimer = null;
           _resetBridge();
-          // 复测 #14 项 3：被踢不是终态——relay 正按阶梯自动重试（首次
-          // 2-5s，连踢转 30s 周期，占用方退出后自愈）。旧实现标 failed +
-          // disconnected，「phase: failed 配对被其他终端占用」让用户以为
-          // 已经死透；现在按「自动重试中」呈现，重试次数可见。
+          // 契约：首次被踢 2~5s 后换 token 重试一次；60s 内再次被踢 → 停止
+          // 自动重连（transport 置 kicked）。前者按「自动重试中」呈现，后者
+          // 明示需关闭占用方；回前台（resumeLink）会清节流立即重试一次。
           final kicks = _relay?.kickRetries ?? 1;
-          _phase('relay', '配对被其他终端占用，自动重试中（第 $kicks 次）');
+          final retrying = _relay?.kickAutoRetryScheduled ?? false;
+          _phase('relay', retrying
+              ? '配对被其他终端占用，即将自动重试（第 $kicks 次）'
+              : '配对被其他终端占用，已暂停自动重连');
           _setStatus(cur.copyWith(
-              link: LinkState.connecting,
+              link: retrying ? LinkState.connecting : LinkState.disconnected,
               clearDetail: true,
-              detail: '配对被其他终端占用——关闭其他远控页面后自动重试（每30s）'));
+              detail: retrying
+                  ? '配对被其他终端占用——2~5 秒后自动重试'
+                  : '配对被其他终端占用——关闭其他远控页面后，回前台或点重连恢复'));
         case RelayState.authRequired:
           _downgradeTimer?.cancel();
           _downgradeTimer = null;
@@ -2120,7 +2133,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     }
     _activeDeviceId = deviceId;
     await _loadJwt();
-    await _connectRelay(sid);
+    await _connectRelay(sid, mid: await vault.readSecret(ns, 'mid'));
   }
 
   @override

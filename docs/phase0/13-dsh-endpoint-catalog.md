@@ -60,7 +60,12 @@
 `directoryPicker/list{path}` → `{path, home, crumbs[], entries[{name,path,hidden}], truncated}` · `createDirectory{path,name}` · `pick`（无参 → 宿主系统选择器）。
 
 ### 上传 / 引用
-`fileUploads/upload{request{data(base64), name?}}` → `{receiptId, file{…}}`；
+`fileUploads/upload{agentId(lookup!), request{data(base64), name?}}` → `{receiptId, file{attachmentId, name, bytes}}`；
+（**`agentId` 是 typert `scope{context:'agent', wire:'agentId'}` lookup 参数，不进
+JSON schema 但网关 `assertExactArguments` 强校验**——缺它即
+`gateway/arguments-invalid: missing "agentId"`；receiptId 只在接收 Agent
+作用域内可引用。另有二进制路由 `POST /api/session/uploadFileBinary?sessionId=…&name=…`
+octet-stream（engine `client.js`：Blob/流走它，Uint8Array 走内联；两者都要 sessionId）。）
 `fileReferences/list{query}` → `[{path, kind}]`（@ 文件补全）；
 `sessionReferenceResolver/candidates{query}` → `[{mention, sessionId, label, displayTitle, cwd, sameWorkspace, createdAt}]`（会话引用补全）。
 

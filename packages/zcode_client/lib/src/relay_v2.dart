@@ -1,14 +1,27 @@
-/// ZCode V2 云 relay 客户端 —— 帧协议以本地桌面版 app.asar 反编译 schema 为准
-/// （docs/phase0/03 §2；asar 偏移 ~321.5M `parseWebRemoteControlRelayV2*`），
-/// 终端侧行为对齐官方 web 远控页终端 `X2t` 与社区 zcode_remote 的 RelayClient。
+/// ZCode V2 云 relay 客户端 —— 帧协议以官方 Relay V2 契约
+/// （zai-org/ZCode docs/web-remote-control/relay-v2-pairing.md）+ 本地桌面版
+/// app.asar 反编译 schema 为准（docs/phase0/03 §2），终端侧行为对齐社区
+/// zcode_remote 的 RelayClient 状态机。
 ///
-/// 帧为扁平 JSON：
-/// 出站 `auth_init{role:"terminal", device_sid, meta?, client_ts}` /
-///      `pair_status_query{device_sid, client_ts}` / `data{payload, client_ts}`
+/// 帧为扁平 JSON（契约字段集，多一字段都可能被 strict 校验拒收）：
+/// 出站 `auth_init{device_sid, meta?, client_ts?}` /
+///      `pair_status_query{client_ts}`（**不带 device_sid**） /
+///      `data{payload, client_ts}`（client_ts 一律**秒级** Unix 时间戳）
 /// 入站 `auth_ack{device_sid, terminal_sid?, pair_status: waiting|matched, server_ts?}` /
 ///      `pair_status_ack{terminal_sid?, pair_status, server_ts?}` /
 ///      `data{payload, server_ts?}` /
 ///      `error{code: AUTH_FAILED|WRONG_PARAM|KICKED|INTERNAL|DEVICE_OFFLINE, message?, server_ts?}`
+///
+/// WS 入口 `wss://<api>/api/v1/remote/ws2?token=…&mid=…`：token 是一次性
+/// role=terminal token，**每次建连前重新申请**（[ZcodeRelayV2Client.connect]
+/// 每轮先走 [TerminalTokenProvider]），URL 从不复用；`mid` 为配对设备 id。
+///
+/// 重连契约（复测 #16 逐项对齐）：
+/// - 心跳 5s ±1s jitter；独立 15s ACK watchdog 判失联（无任何入站帧即断）；
+/// - KICKED：首次延迟 2~5s 随机、换新 token 重连**一次**；60s 内再次收到
+///   → 停止自动重连，transport 置 kicked（回前台 [resumeIfNeeded] 或手动重连恢复）；
+/// - token 接口 401 → auth-required，停止自动重连（不清除已启用记录）；
+/// - 5xx/网络错误：1s 起、上限 30s、带 jitter 指数退避，auth_ack 后清零。
 ///
 /// HTTP（asar `ms()` 客户端）：POST /api/v1/remote/token {role:"terminal"}
 /// `Authorization: Bearer <z.ai JWT>`，15s 超时；响应 `{code:0,msg,data:{token(22字符),expires_in}}`。
@@ -203,7 +216,14 @@ class ZcodeRelayV2Client {
   /// 未配对成功期间连续被踢次数（UI 呈现重试进度用）。
   int _kickStreak = 0;
 
+  /// 本次 KICKED 是否排定了 2~5s 自动重试（false = 60s 窗口内重复被踢，
+  /// 已按契约停止自动重连——UI 据此区分「重试中」与「已暂停」）。
+  bool _kickAutoRetryScheduled = false;
+
   String? deviceSid;
+
+  /// 配对设备 mid（WS 入口 `&mid=` 参数；V2 配对 URL 必有，适配器注入）。
+  String? deviceMid;
   String? terminalSid;
   RelayState state = RelayState.disconnected;
 
@@ -223,7 +243,11 @@ class ZcodeRelayV2Client {
   /// 当前连续被踢次数（重新配对成功即清零）。
   int get kickRetries => _kickStreak;
 
-  static int _nowMs() => DateTime.now().millisecondsSinceEpoch;
+  /// 被踢后是否排定了自动重试（false = 已按契约暂停自动重连）。
+  bool get kickAutoRetryScheduled => _kickAutoRetryScheduled;
+
+  /// 契约：client_ts 为**秒级** Unix 时间戳（毫秒会被拒收）。
+  static int _nowSec() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
   void _log(String m) => onLog?.call(m);
 
@@ -247,23 +271,29 @@ class ZcodeRelayV2Client {
     lastFailure = null;
     _setState(RelayState.connecting);
     try {
+      // 契约：token 每次建连前重新申请（60s 一次性），URL 从不复用。
       final token = await tokenProvider.fetchToken(apiOrigin);
       if (stale()) return null;
       final wsBase = apiOrigin.replaceFirst(RegExp('^http'), 'ws');
-      final url = Uri.parse('$wsBase${ZcodeRelayV2.relayWsPath}?token=$token');
+      final url = Uri.parse('$wsBase${ZcodeRelayV2.relayWsPath}')
+          .replace(queryParameters: {
+        'token': token,
+        if (deviceMid != null && deviceMid!.isNotEmpty) 'mid': deviceMid!,
+      });
       final sock = await _socketFactory(url);
       if (stale()) {
         await sock.close();
         return null;
       }
       await _attach(sock);
+      // 契约：auth_init 只带 device_sid、可选 meta、可选 client_ts（秒级）。
+      _setState(RelayState.authenticating);
       _send(jsonEncode({
         'type': 'auth_init',
-        'role': 'terminal',
         'device_sid': sid,
         if (deviceName != null)
           'meta': {'platform': 'android', 'version': '1.0', 'name': deviceName},
-        'client_ts': _nowMs(),
+        'client_ts': _nowSec(),
       }));
       final ack = await frames
           .firstWhere((f) => f.type == 'auth_ack' || f.type == 'error')
@@ -273,10 +303,13 @@ class ZcodeRelayV2Client {
         return null;
       }
       if (ack.type == 'error') {
-        _handleRelayError(ack);
+        // 处理已由 _attach 的入站监听完成（error 帧在进 _frames 之前就
+        // 走过 _handleRelayError）。此处不能再调一次——旧代码重复调用导致
+        // KICKED 双计数、首踢排定的 2~5s 快速重试被第二次调用自己取消。
         return ack;
       }
       terminalSid = ack.raw['terminal_sid'] as String?;
+      _failures = 0; // 契约：auth_ack 后退避清零
       _startHeartbeat();
       _applyPairStatus(ack.pairStatus);
       return ack;
@@ -354,7 +387,7 @@ class ZcodeRelayV2Client {
     _send(jsonEncode({
       'type': 'data',
       'payload': payload,
-      'client_ts': _nowMs(),
+      'client_ts': _nowSec(),
     }));
     return true;
   }
@@ -368,7 +401,7 @@ class ZcodeRelayV2Client {
     _outboundQueue.clear();
     _log('flushing ${queued.length} queued payload(s)');
     for (final p in queued) {
-      _send(jsonEncode({'type': 'data', 'payload': p, 'client_ts': _nowMs()}));
+      _send(jsonEncode({'type': 'data', 'payload': p, 'client_ts': _nowSec()}));
     }
   }
 
@@ -380,6 +413,7 @@ class ZcodeRelayV2Client {
       _waitingTimer = null;
       _failures = 0;
       _kickStreak = 0;
+      _kickAutoRetryScheduled = false;
       _lastKickAt = null; // 复测 #12：重新配对成功即清踢出节流
       final rePair = _wasPaired;
       _wasPaired = true;
@@ -485,10 +519,9 @@ class ZcodeRelayV2Client {
     final code = frame.errorCode ?? 'UNKNOWN';
     final message = frame.raw['message']?.toString();
     if (code == 'KICKED') {
-      // 会话冲突（同一配对已有其他终端在线）。
-      // 复测 #12 修复：旧实现 60s 内只重试一次，被再次踢出后**永不重试**——
-      // 其他终端退出后本端永远停在 kicked。现在：首次 2-5s 重试；若仍被踢
-      // （60s 内重复），转入 30s 周期重试直到配对空闲（其他终端离开后自愈）。
+      // 会话冲突（同一配对已有其他终端在线）。契约：首次延迟 2~5s 随机、
+      // 换新 token 重连**一次**；60s 内再次收到 → 停止自动重连，transport
+      // 置 kicked（关掉占用的其他远控页面后回前台/手动重连恢复）。
       final now = DateTime.now();
       final last = _lastKickAt;
       _lastKickAt = now;
@@ -499,16 +532,17 @@ class ZcodeRelayV2Client {
       // 新配对建立时冲进桌面端——matched 的自动冲刷发生在 adapter 清队之前。
       _outboundQueue.clear();
       unawaited(_detachSocket());
-      _setState(RelayState.kicked);
-      final rapid = last == null || now.difference(last).inMilliseconds >= 60000;
-      if (!_disposed && !_userClosed) {
+      final firstInWindow =
+          last == null || now.difference(last).inMilliseconds >= 60000;
+      _kickAutoRetryScheduled = false;
+      if (!_disposed && !_userClosed && firstInWindow) {
+        _kickAutoRetryScheduled = true;
         _reconnect?.cancel();
         _reconnect = Timer(
-            rapid
-                ? Duration(milliseconds: 2000 + _math.nextInt(3001))
-                : const Duration(seconds: 30),
+            Duration(milliseconds: 2000 + _math.nextInt(3001)),
             () => deviceSid != null ? connect(deviceSid!) : null);
       }
+      _setState(RelayState.kicked);
       return;
     }
     // 凭据类错误：重连无意义，停在 authRequired 等用户重授权；
@@ -548,8 +582,7 @@ class ZcodeRelayV2Client {
         if (state != RelayState.paired && state != RelayState.waitingPair) return;
         _send(jsonEncode({
           'type': 'pair_status_query',
-          'device_sid': deviceSid,
-          'client_ts': _nowMs(),
+          'client_ts': _nowSec(),
         }));
         schedule();
       });
@@ -559,11 +592,13 @@ class ZcodeRelayV2Client {
     _resetAckWatchdog();
   }
 
-  /// 30s 无任何入站帧 → 视为链路死亡，重连。
+  /// 契约：独立 15s ACK watchdog —— 15s 无任何入站帧（auth_ack /
+  /// pair_status_ack / data / error 都算 ACK）→ 判定链路死亡，立即重建。
   void _resetAckWatchdog() {
     _ackWatchdog?.cancel();
-    _ackWatchdog = Timer(const Duration(seconds: 30), () {
+    _ackWatchdog = Timer(ZcodeRelayV2.ackWatchdog, () {
       if (_disposed || _userClosed) return;
+      _log('ack watchdog: 15s 无入站帧 → 链路死亡，重建');
       _setState(RelayState.reconnecting);
       _scheduleReconnect(immediate: true);
     });
@@ -585,12 +620,15 @@ class ZcodeRelayV2Client {
     unawaited(_detachSocket());
     _setState(RelayState.reconnecting);
     _reconnect?.cancel();
+    // 契约：1s 起、上限 30s、带 jitter 的指数退避（auth_ack 后清零）。
+    final base = (ZcodeRelayV2.reconnectInitialMs << min(_failures++, 16))
+        .clamp(ZcodeRelayV2.reconnectInitialMs, ZcodeRelayV2.reconnectMaxMs);
+    final jitter = base * 0.2; // ±20%（asar WebRemoteControlV2RetryPolicy）
     final delay = immediate
         ? const Duration(milliseconds: 300)
         : Duration(
-            milliseconds: (ZcodeRelayV2.reconnectInitialMs <<
-                    min(_failures++, 16))
-                .clamp(ZcodeRelayV2.reconnectInitialMs, ZcodeRelayV2.reconnectMaxMs));
+            milliseconds:
+                (base + (_math.nextDouble() * 2 - 1) * jitter).round());
     _reconnect = Timer(delay, () {
       if (deviceSid != null) connect(deviceSid!).catchError((Object _) => null);
     });
@@ -674,7 +712,12 @@ class ZcodeRelayV2Client {
 
 enum RelayState {
   disconnected,
+
+  /// token/WS 建立中（fetchToken → WebSocket connect）。
   connecting,
+
+  /// WS 已连、auth_init 已发，等 auth_ack（配对状态机第二段）。
+  authenticating,
   waitingPair,
   paired,
   authRequired,

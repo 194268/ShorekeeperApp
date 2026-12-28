@@ -34,7 +34,7 @@
 | 会话列表（只显未归档）/模型选择（对齐 web）/定时任务触发卡/收起框 | ✅ 前轮（doc 10 收口） |
 | 滚动反馈（彗星+边辉+触觉）/滑动返回 | ✅ 本轮（TechScrollFeedback v2 + SwipeBack 速度追踪） |
 | 全局搜索/审批通知栏快捷操作 | ✅ 前轮（P2） |
-| 文件上传/工作区文件浏览 | ⛔ 阻塞：dsh-go 引擎无移动端文件面（doc 10 §端点目录只有会话/消息域）；需引擎侧新增 |
+| 文件上传/工作区文件浏览 | ✅ 第八轮解除阻塞：文件面一直在（doc 13 已勘误）——`fileUploads/upload` 的 `agentId` 是网关强校验的 lookup 参数（schema 不列），旧实现没带 → `missing "agentId"`；现双路由（binary 首选 + 内联回退），receiptId 绑定活跃会话 |
 
 ## 3. AG 平台（对照 agy-remote / agy-pilot / premote）
 
@@ -295,3 +295,56 @@
    - **VCP**：交流/油表/守听（GuardService）/通知/桥配置（设置页）/图片
      （代理+编码）/表情包/HTML/工具卡/长按菜单（复制/引用/编辑/删除/重发）
      ——全部接线。定时任务 ⛔ 维持阻塞（上游桥无调度域）。
+
+## 5f. 第八轮真机复测（2 条，本轮收口）
+
+1. **DSH 文件上传无效（阻塞解除）**——根因链（引擎源码级实证，非「无移动端文件面」）：
+   - **真根因**：`fileUploads/upload` 的 typert 定义是
+     `scope{context:'agent', wire:'agentId'}`——首参 `agent` 走
+     `source:'lookup'`（**不进 JSON schema 参数表**），网关
+     `assertExactArguments`（dsh-api-gateway index.js）把 lookup 参数计入
+     expected 且不在 acceptsMissing → 缺失即
+     `gateway/arguments-invalid: missing "agentId"`。与第七轮
+     `commands/execute` 完全同款。旧实现 args 只带 `request{data,name}` →
+     上传请求其实发了、被网关拒绝、store 捕获后 toast（真机上被当成
+     「无效」）。doc 13 端点目录的参数形状已勘误。
+   - **辅助事实**：引擎 `dsh-client-file-upload/client.js` 官方客户端是
+     双路由——Blob/字节流走 `POST /api/session/uploadFileBinary?sessionId=…&name=…`
+     （octet-stream，传输超时放宽 10 分钟，响应 `{ok,value{receiptId,file}}`），
+     Uint8Array 走内联 `fileUploads.upload(sessionId, {data})`（官方也是把
+     sessionId 作 agentId 首参）。receipt 描述明确「Per-upload authority
+     accepted only inside the receiving Agent scope」——上传必须绑定将要
+     prompt 的会话。
+   - **修复**：`dsh_client` 新增 `DshRpc.postRaw`（octet-stream + cookie +
+     10min 超时）；`uploadFile` 改双路由（binary 200 权威应答（含业务错误）
+     直接抛/返回，非 200（老引擎 404 等）回退内联 + `agentId`）；
+     `DshStore.uploadFile` 以 `active` 会话为上传目标（未开对话时明确报
+     「附件必须绑定会话上传」）；UI 链路（选文件→pending chip→file 块
+     →prompt）原样贯通。测试：binary 200 与 404 回退两用例（断言 query、
+     content-type、agentId、原始字节）。
+2. **ZCode 连接不稳定/自动重连连不上（Relay V2 契约逐项对齐）**——
+   - **auth_init 字段集**：删 `role`（契约：只带 device_sid + 可选 meta +
+     可选 client_ts）；`client_ts` 全帧改**秒级**（auth_init /
+     pair_status_query / data，毫秒会被拒收）。
+   - **WS 入口**：补 `&mid=`（配对 URL 的设备 mid，vault 逐设备存取贯穿
+     login/restore/resume/switchDevice 五条路径）。
+   - **pair_status_query**：删 `device_sid`（契约明令不带）。
+   - **心跳/看门狗**：5s ±1s jitter（原 ±20% 数值等价，注释改契约口径）；
+     ACK watchdog 30s→**15s**（独立计时、任何入站帧都算 ACK）。
+   - **KICKED 有界重试**：首次 2~5s 随机换 token 重连**一次**；60s 内再次
+     收到 → 停止自动重连、transport 置 kicked（旧实现转 30s 周期——不符合
+     契约且掩盖双计数 bug）；kicked 后回前台 resumeLink 清节流立即重试。
+     UI 区分「即将自动重试」与「已暂停（需关占用方/回前台）」。
+   - **真 bug（本轮测试抓出）**：error ack 被 `_attach` 监听与 connect()
+     **双重处理** → KICKED 双计数、首踢排定的快速重试被第二次调用自己
+     取消（旧代码首踢快速重试从未真正生效，永远落在 30s 慢速档）。
+     修复：connect() 不再重复调 `_handleRelayError`。
+   - **退避**：1s 起、上限 30s、**加 ±20% jitter**（原为裸指数）；
+     `_failures` 改在 **auth_ack 后清零**（原在 matched 才清）。
+   - **状态机**：`RelayState` 补 `authenticating`（connecting →
+     authenticating → waitingPair → paired 全链完整，社区 RelayClient 同构）；
+     token 每次建连前重新申请（既有行为，加契约注释）。
+   - **测试**：心跳帧形状（无 device_sid/秒级 ts）、auth_init 字段集、
+     WS 入口 mid、KICKED 有界重试全流程（2~5s 重试一次 + 60s 内再踢即停
+     + 5.5s 无新 socket）、契约常量表；zcode_client 69→72，dsh_client
+     33→34，全仓 157 全绿。
