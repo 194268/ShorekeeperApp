@@ -23,7 +23,7 @@
 | **闲时任务** 列表/创建 | ✅ 本轮（带兜底） | off-peak-task 通道 `list`/`createTask`（OffPeakTaskService Facade 签名） |
 | **添加上下文**（引用消息 conversationQuotes） | ✅ 本轮 | §9.3 xk schema（单条 ≤8000 字） |
 | 压缩上下文 / 跟随模式 / 重命名 / 删除会话 | ✅ 本轮 | compact / setFollowupMode / renameSession / deleteSession |
-| 附件上传（图片/文件） | ⛔ 阻塞 | 需 v4/attachment 三段式（begin→chunk→commit）；通道方法名（推断 attachmentBeginV4 等）未活体验证——配对始终被其他终端占用（KICKED）。补齐需：手机选文件 + 384KB 分块 + sha256，待一次活体配对后按 bundle 锚点 `_ue`/`Cue` schema 实测 |
+| 附件上传（图片/文件） | ✅ 第九轮（§5g-2） | 终端面真身 = zcode-agent.attachmentBeginV4/ChunkV4/CommitV4（bundle 4.2.1 实证）：begin→384KB 分片→commit→ref，sendText/createSession.attachments=[{ref,fileName,mime,bytes}]；UI 全链路（选文件→chip→上传→发送）。活体收发留待配对空闲复测 |
 | 定时任务运行历史 | ⛔ 阻塞 | 桌面 Facade 有 `listAutomationRuns`，但 `automation/*` 移动 RPC 方法表无 runs 方法（bundle 取证）；等桌面端暴露 |
 | 上下文共享导入（context_refs） | ⛔ 阻塞 | `context_refs[]` 仅支持 `{kind:"shared_context_import", context_id}` 且 ≤1 条；共享上下文的列表方法未在移动桥暴露，无法从手机创建 context_id |
 
@@ -43,7 +43,7 @@
 | 连接器客户端（WebSocket+token：auth/list/open/prompt/turn/approval） | ✅ 前轮（AgyConnectorClient + 连接器卡） |
 | 快捷操作台（探测/直达页面/URL 管理） | ✅ 前轮 |
 | 滚动反馈 | ✅ 本轮（补 TechScrollFeedback） |
-| 纯 App 内操作 PC 侧进程 | ⛔ 硬边界：所有社区方案（agy-remote PWA/premote KVM/agy-pilot 守护）都需要 PC 侧伴生组件；Google OAuth 嵌入式 WebView 被协议层封死 + 远端信令不可达。App 内无法单方面解除 |
+| 纯 App 内操作 PC 侧进程 | ✅ 伴生件随仓库提供（第九轮） | PC 侧硬边界本身不可绕（agy 二进制只在 PC）——但守岸人官方连接器已落地 `tooling/agy_connector.js`（零依赖单文件，doc 16 §6 路线 A 一步启动）；AG Shell 内含使用说明卡 + 发言行（语音输入） |
 
 ## 4. VCP 平台
 
@@ -348,3 +348,125 @@
      WS 入口 mid、KICKED 有界重试全流程（2~5s 重试一次 + 60s 内再踢即停
      + 5.5s 无新 socket）、契约常量表；zcode_client 69→72，dsh_client
      33→34，全仓 157 全绿。
+
+## 5g. 第九轮真机复测（6 条，本轮收口）
+
+1. **ZCode 会话没有全同步**——四个缺口一起补：
+   - **工作区隔离（主根因，架构性）**：桌面会话按工作区隔离，App 只桥
+     bootstrap 里的第一个工作区 → 其余工作区的会话永远看不到。现
+     **全部工作区留档**（`workspaces` getter）+ 侧边栏「工作区选择行」+
+     工作区/分支 sheet：切换 = 断旧桥 → 新桥代数重开 → 对新工作区重跑
+     引导链（bootstrap 不重发，列表/订阅按新 scope 重建）。
+   - **归档会话手机上永远消失**：`listSessions` 旧的硬过滤把
+     `listArchivedTasks` 标记的行直接丢掉。现在归档行**保留在数据源**
+     （`AgentSessionSummary.archived` 新字段），侧边栏「归档」开关默认关、
+     打开即显示（打开时补一次 refreshSessions）。
+   - **索引快照丢失无兜底**：订阅 ack 后 snapshot 迟迟不到（部分同步/零
+     同步的另一种形态）旧看门狗不管。现记 `_indexSubscribedAt` +
+     `_indexSnapshotSeen`，8s 无 snapshot → 强制 resync（forceSnapshot）。
+   - 排查确认本就正确的部分：sessions-index topic 恒等
+     `sessions-index/<workspaceIdentity ?? workspacePath>`（bundle rle 同
+     式）；snapshot/deltas 全量应用 + seq 断裂 resync 已有；listTasks/listPinnedTasks/
+     listArchivedTasks 三通道无分页上限（bundle `listTaskMetas` 逐字）。
+
+2. **ZCode 附件上传（§14 v4/attachment 三段式落地，前轮阻塞解除）**——
+   - **通道取证（bundle 4.2.1 host index.js）**：终端面真身 =
+     zcode-agent 大对象上的 `attachmentBeginV4 / attachmentChunkV4 /
+     attachmentCommitV4 / attachmentAbortV4`（宿主方法从入参取
+     uploadId/sessionId/fileName/mime/totalBytes/totalChunks/checksum，
+     connectionId 由宿主注入）。常量：20MB 上限、384KB 原始 chunk
+     （WI=bN 同值）、64 片上限、`sha256:<64hex>` 校验、零字节 ⇔ 0 片。
+   - **实现**：`zcode_client` 新增 `V4Attachment` 常量/校验 +
+     attachmentBegin/Chunk/Finish/ref 构造器 + sendText/createSession
+     的 attachments 引用（cc strict：{ref,fileName,mime,bytes}）；
+     `PendingAttachment` 补 `bytes` 字段（DSH 走路径、ZCode 只收字节）；
+     adapter `uploadAttachment`（begin → staging 逐片 384KB（nextChunkIndex
+     必须递增）→ commit 取 ref；checksum 命中 committed 秒传）；
+     `sendMessage(attachments:)` / `createSessionWithText(attachments:)`
+     （新会话 = create 带正文 → upload → sendText 引用的原子序列）。
+   - **UI**：`+` 选文件（file_selector，≤9 个）→ chip（可移除）→ 发送时
+     上传；新对话同样支持（firstInput.attachments）。
+   - **测试**：chunk 切分/0 片约定/uploadId 正则/cc strict 形状/
+     begin 参数集/缺字节拒绝（zcode_client +5、app +1）。
+
+3. **ZCode 新建会话缺桌面端功能**——composer 对照桌面逐项补齐：
+   - **占位提示** = 官方同款「向 ZCode 提问，使用 @ 添加上下文，使用 /
+     选择命令或能力」；
+   - **@ 上下文**：空框输入 `@` → 引用消息选择器（历史行倒序，取 ≤8000
+     字折进 conversationQuotes——与长按「引用为上下文」同源）；
+   - **/ 命令**：空框输入 `/` → 命令面板。数据源 = **workspace-config
+     订阅**（bundle 实证终端面 `subscribeWorkspaceConfigV4` +
+     `onDynamicWorkspaceConfigFrame`，topic `workspace-config/<identity>`
+     ，snapshot `{config:{slashCommands}}` + delta `config.updated`）；
+     订阅不可用退回常用命令静态表（面板内明示来源）；
+   - **左下 `+`** = 附件入口（项 2）；
+   - **权限模式下拉**：composer 上方 chip 行——「完全访问」（橙 #FF8A30，
+     = yolo）高亮、点开五模式说明卡（build/edit/plan/yolo/guarded →
+     switchCollaborationMode，既有通道）；
+   - **模型+思考等级**：同 chip 行「模型 · 思考」→ 既有模型 sheet；
+   - **分支/工作树选择**：chip「分支 / 工作区」+ 侧边栏入口 →
+     **git 通道**（D7e 白名单含 Git）：`getLocalBranches{workspacePath}`
+     列表 + `switchBranch{workspacePath,targetBranchName}` 切换（尽力而
+     为，错误透传）。**手机新建 worktree 不可达**：createSession 的
+     worktreeCreation 是「已建 worktree 描述符」（n6 = path/sha/ref/output
+     strict），创建本身在桌面 managed-worktrees 通道——**不在 D7e 白名单**
+     → 精确记录，UI 引导桌面端创建后在此切换；
+   - **语音输入**：见项 5；**发送按钮**：既有；
+   - **底部快捷能力入口**：周报总结 / 报错修复 / PPT 制作（模板填入输入框）
+     + 闲时任务（开任务面板）。
+4. **重连误弹「回复完成」（根因级修复）**：`ZcodeV4SessionState._emitRow`
+   一直**无视 snapshotReplay 标记**——重连/resync 的整帧回放把历史行当真实
+   增量发进事件流：TextDelta 把 CompletionNotify 的「10 分钟内有活动」闸门
+   刷成最新（闸门防「回放历史终态」的前提是回放不带活动，被自己打破了），
+   随后回放的 assistantText/turnHeader 终态恰好过闸 + 1.5s 去抖 → 每次切出
+   重连必误弹。修复：snapshot 整帧**不发文本与终态事件**（UI 直接读 rows
+   渲染，`_emitPhaseStatus` 同步抑制终态、保留 running）；只有真实 deltas
+   进事件流 → 提醒只对真实新回复生效。测试：v4_replay_test 4 用例（回放
+   静默/终态相位抑制/running 保留/真实增量照发）。DSH 复核：follow snapshot
+   只发 unknown 状态、历史不走事件流——无同款缺陷。
+5. **额度「额度不可用」**：排查结论 = **通道没接错**（usage-stats 与
+   coding-plan-subscription 都在移动桥白名单 D7e；终端面 zcode-agent 全部
+   ~110 个方法逐一枚举**无任何额度/套餐方法**），返回形状解析与桌面
+   getSnapshotForRequest 逐字一致（remaining{count,isShow,percentage,
+   nextResetTime} + unavailableReason）。「不可用」= 桌面账号层如实上报：
+   `no_plan`（未订阅编码套餐）/ `not_configured`（桌面未登录套餐或无
+   BigModel Key）/ `unavailable`——桌面同状态下同样显示为空。修复 =
+   `usageEntitlementE()` 错误透传 + 三种原因精确转译成中文空态说明 +
+   RPC 失败与「桌面说没有」分开呈现。
+6. **全平台语音输入**：**真根因 = manifest 缺 `RECORD_AUDIO`**——
+   speech_to_text 的 SpeechRecognizer 必需，旧 manifest 从未声明 → 所有
+   平台 `initialize()` 必失败（DSH 的「语音」实际也从未真正可用）。修复：
+   - manifest 补 RECORD_AUDIO（运行时授权由 speech_to_text 引导）；
+   - 新建共享助手 `app/lib/ui/voice_input.dart`（SkVoice：点按开始/再点
+     停止、zh_CN、结果**填输入框不自动发送**、无权限/不可用降级提示）；
+   - **ZCode**：composer 麦克风（会话 + 新对话两处）；
+   - **VCP**：输入栏麦克风；
+   - **AG**：连接器卡新增发言行（prompt + 麦克风 + 发送）——此前客户端有
+     sendPrompt 但 UI 无入口；
+   - **DSH**：入口已有，权限补上后首次真正可用。
+   PC 侧 STT 不引入（本机 speech_to_text 即设备端识别；DSH 引擎 speech/*
+   通道留待后续按需）。
+
+### 项 6（PC 连接器）与本轮其他落点
+
+- **PC 端薄连接器落地**：`tooling/agy_connector.js`（零依赖 Node ≥16 单
+  文件，仅 http/crypto/child_process/fs）：doc 14 §6 线协议逐帧实现——
+  WS 服务器（RFC6455 最小实现：握手/掩码解包/ping-pong/close）+ 首帧
+  token 鉴权（timingSafeEqual）+ spawn `agy acp`（ACP v1 JSON-RPC
+  stdio：initialize→session/new|load→session/prompt→session/cancel→
+  session/set_mode）+ session/update→turn 帧翻译（text/thinking/step）+
+  session/request_permission→approval 转发（**绝不代答**，应答回注
+  {outcome:{outcome,optionId}}）+ `agy usage --json` 5 分钟轮询上报 +
+  可选 AES-256-GCM（`--secret`；密钥 = SHA-256("shorekeeper-agy:"+secret)，
+  加密帧 {type:"enc",iv,tag,data}，明文帧拒收防降级）。
+- **App 侧配套**：AgyConnectorClient 补 secret 解密/加密（cryptography
+  包 AES-GCM）+ activeSessionId 跟踪 + `_AgyPromptRow` 发言行；AG Shell
+  使用说明卡更新为具体启动命令；doc 16 路线 A 同步。
+- 语法自检：`node --check` 通过 + AES-GCM 帧形状自测通过（本机无 agy，
+  ACP 会话面活体验证留待 PC 上跑连接器后）。
+
+### 第九轮测试台账
+
+core 4 / dsh_client 34 / zcode_client 77（+5 附件与 workspace-config）/
+app 54（+7：v4_replay 4 + adapter 额度透传/工作区守卫/缺字节拒绝 3）
+= **169 全绿**；四包 analyze 0 error / 0 warning。

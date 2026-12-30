@@ -5,6 +5,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- 语音输入（复测 #15 项 5）：speech_to_text 的 SpeechRecognizer 必须；
+         旧 manifest 缺它 → 所有平台的语音入口 initialize() 必失败（DSH 的
+         「语音」实际从未真正可用过）。运行时授权由 speech_to_text 引导。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
 
     <application
         android:label="守岸人"

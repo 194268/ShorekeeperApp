@@ -85,9 +85,21 @@ class ZcodeV4SessionState {
     _emitPhaseStatus(s);
   }
 
+  /// 快照相位投影。**终态不下发**（复测 #15 项 3）：snapshot 语义是「当前
+  /// 已知状态」——初次订阅/断线重连/20s 看门狗 resync 都会整帧重放，历史
+  /// completed/cancelled/error 若当事件发，会被回复完成提醒当作「真实新
+  /// 终态」误报（重连后 10 分钟活动闸门恰好被回放前的真实活动放行）。
+  /// UI 的会话相位直接读 [control]，不依赖这条事件；running 照发（仅刷新
+  /// 活动时间戳，且随后的真实增量终态正是要提醒的）。
   void _emitPhaseStatus(V4Snapshot s) {
     final phase = s.control?['phase']?.toString() ?? '';
-    _emit(SessionStateEvent(sessionId, status: _statusOfPhase(phase),
+    final status = _statusOfPhase(phase);
+    if (status == SessionStatus.completed ||
+        status == SessionStatus.cancelled ||
+        status == SessionStatus.error) {
+      return;
+    }
+    _emit(SessionStateEvent(sessionId, status: status,
         lastActiveAt: DateTime.now()));
   }
 
@@ -173,7 +185,14 @@ class ZcodeV4SessionState {
 
   // ---- 统一事件投影 ----
 
+  /// [snapshotReplay] = 本行来自 snapshot 整帧（初次订阅 / 重连 / resync）。
+  /// **回放不下发文本与终态事件**（复测 #15 项 3 根因）：旧实现无视此标记，
+  /// 重连后整段历史被当作 TextDelta 重发——完成提醒的「10 分钟内有活动」
+  /// 闸门被回放本身刷新成最新，随后回放的 assistantText 终态事件恰好过闸，
+  /// 去抖 1.5s 后误弹「回复完成」。回放内容 UI 直接读 [rows] 渲染；
+  /// 只有真实增量（deltas）才进事件流 → 完成提醒只对真实新回复生效。
   void _emitRow(V4Row r, {bool snapshotReplay = false}) {
+    if (snapshotReplay) return;
     switch (r.kind) {
       case V4RowKind.userInput:
         _emit(SessionStateEvent(sessionId,

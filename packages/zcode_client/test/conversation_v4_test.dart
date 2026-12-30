@@ -154,6 +154,70 @@ void main() {
     });
   });
 
+  group('附件三段式（复测 #15 项 1b；§14）', () {
+    test('chunk 切分：384KB 原始字节、0 字节 ⇔ 0 片、超限 64 片判定', () {
+      expect(V4Attachment.chunkBytes, 384 * 1024);
+      expect(V4Attachment.chunksFor(0), 0);
+      expect(V4Attachment.chunksFor(1), 1);
+      expect(V4Attachment.chunksFor(384 * 1024), 1);
+      expect(V4Attachment.chunksFor(384 * 1024 + 1), 2);
+      expect(V4Attachment.chunksFor(20 * 1024 * 1024), 54); // ceil(20MB/384KB)=54 ≤64
+      expect(V4Attachment.maxChunks, 64);
+      expect(V4Attachment.isValidUploadId('up-abc_123:ok'), isTrue);
+      expect(V4Attachment.isValidUploadId('-bad'), isFalse); // 首字符必须字母数字
+      expect(V4Attachment.isValidUploadId(''), isFalse);
+    });
+
+    test('attachmentRef：cc strict 形状（多余字段会让桌面 zod 拒收）', () {
+      final r = V4Commands.attachmentRef(
+          ref: 'att-1', fileName: '报告.pdf', mime: 'application/pdf', bytes: 1024);
+      expect(r.keys.toSet(), {'ref', 'fileName', 'mime', 'bytes'});
+    });
+
+    test('attachmentBegin：scope+sessionId+元数据+0 片约定', () {
+      final p = V4Commands.attachmentBegin(
+        scope: {'workspacePath': '/w', 'workspaceIdentity': 'id-1'},
+        sessionId: 'sess-9',
+        uploadId: 'up-1',
+        fileName: 'a.png',
+        mime: 'image/png',
+        totalBytes: 0,
+        checksum: 'sha256:' + '0' * 64,
+      );
+      expect(p['sessionId'], 'sess-9');
+      expect(p['uploadId'], 'up-1');
+      expect(p['totalChunks'], 0); // totalBytes===0 ⇔ totalChunks===0（superRefine）
+      expect(p['checksum'], startsWith('sha256:'));
+      expect(p.containsKey('workspaceIdentity'), isTrue);
+    });
+
+    test('sendText/createSession 携带附件引用', () {
+      final refs = [
+        V4Commands.attachmentRef(ref: 'r1', fileName: 'a.png', mime: 'image/png', bytes: 10),
+      ];
+      final s = V4Commands.sendTextPayload('看这个', attachments: refs);
+      expect((s['attachments'] as List).first, refs.first);
+      final c = V4Commands.createSessionPayload(
+          workspaceId: 'wk', text: '开', attachments: refs);
+      final fi = c['firstInput'] as Map;
+      expect(fi['text'], '开');
+      expect((fi['attachments'] as List).first, refs.first);
+      // 无附件时不带键（schema optional）
+      expect(V4Commands.sendTextPayload('x').containsKey('attachments'), isFalse);
+    });
+  });
+
+  group('workspace-config 订阅（复测 #15 项 2：斜杠命令）', () {
+    test('topic = workspace-config/<identity ?? path>（§4.5）', () {
+      final p = V4Commands.buildWorkspaceConfigSubscribe(
+          workspace: {'workspaceKey': 'ignored', 'workspaceIdentity': 'ident-3'});
+      expect(p['topic'], 'workspace-config/ident-3');
+      final p2 = V4Commands.buildWorkspaceConfigSubscribe(
+          workspace: {'workspaceKey': 'k', 'workspacePath': 'D:/x'});
+      expect(p2['topic'], 'workspace-config/D:/x');
+    });
+  });
+
   group('wire 帧组装（§5.2 complete/fragment）', () {
     TopicWireAssembler makeAssembler(List<Map<String, dynamic>> frames,
         {int fragmentCount = 3}) {

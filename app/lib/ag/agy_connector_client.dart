@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 
 /// Antigravity 连接器客户端（复测 #11）。
@@ -13,6 +16,7 @@ import 'package:flutter/foundation.dart';
 /// - 会话持久化由 Antigravity 原生提供（session/load 重放），无需 tmux。
 ///
 /// 本客户端是纯 UI 态机器：connect → auth_ok → sessions/turn/approval。
+/// PC 侧连接器实现：[tooling/agy_connector.js]（复测 #15 项 6）。
 class AgyConnectorClient extends ChangeNotifier {
   AgyConnectorClient();
 
@@ -23,6 +27,10 @@ class AgyConnectorClient extends ChangeNotifier {
 
   WebSocket? _ws;
   StreamSubscription<dynamic>? _sub;
+
+  // —— 可选 AES-256-GCM（连接器 --secret 对应；密钥 = SHA-256("shorekeeper-agy:"+secret)）——
+  static final AesGcm _aes = AesGcm.with256bits();
+  SecretKey? _encKey;
 
   /// 会话列表（连接器 list 投影）。
   List<AgySession> sessions = const [];
@@ -41,7 +49,9 @@ class AgyConnectorClient extends ChangeNotifier {
   bool get connected => state == ConnectorState.ready;
 
   /// 连接（8s 硬超时；网络探针纪律）。
-  Future<void> connect(String url, String token) async {
+  ///
+  /// [secret] = 连接器 `--secret` 启用的 AES-256-GCM 口令（可选）。
+  Future<void> connect(String url, String token, {String? secret}) async {
     await disconnect();
     _error = null;
     final u = Uri.tryParse(url.trim());
@@ -49,6 +59,12 @@ class AgyConnectorClient extends ChangeNotifier {
       _error = 'URL 无法解析（例：ws://100.x.x.x:9471/agy）';
       notifyListeners();
       return;
+    }
+    if (secret != null && secret.trim().isNotEmpty) {
+      final digest = sha256.convert(utf8.encode('shorekeeper-agy:${secret.trim()}'));
+      _encKey = SecretKey(Uint8List.fromList(digest.bytes));
+    } else {
+      _encKey = null;
     }
     state = ConnectorState.connecting;
     notifyListeners();
@@ -59,7 +75,15 @@ class AgyConnectorClient extends ChangeNotifier {
       final ws = await WebSocket.connect(wsUrl.toString())
           .timeout(const Duration(seconds: 8));
       _ws = ws;
-      ws.add(jsonEncode({'type': 'auth', 'token': token.trim()}));
+      // 鉴权帧：加密通道开启时同样加密（连接器拒收明文帧）
+      final authFrame = {'type': 'auth', 'token': token.trim()};
+      if (_encKey != null) {
+        _encrypt(authFrame).then((enc) {
+          if (_ws != null) _ws!.add(enc);
+        }).catchError((Object _) {});
+      } else {
+        ws.add(jsonEncode(authFrame));
+      }
       _sub = ws.listen((data) => _onFrame(data.toString()), onDone: () {
         if (state == ConnectorState.ready) {
           state = ConnectorState.idle;
@@ -100,15 +124,64 @@ class AgyConnectorClient extends ChangeNotifier {
   void _send(Map<String, dynamic> frame) {
     final ws = _ws;
     if (ws == null || state != ConnectorState.ready) return;
+    final key = _encKey;
+    if (key != null) {
+      // 加密通道：所有帧（含 auth）都走 AES-256-GCM（连接器对明文帧拒收）
+      _encrypt(frame).then((enc) {
+        if (_ws != null) _ws!.add(enc);
+      }).catchError((Object _) {});
+      return;
+    }
     ws.add(jsonEncode(frame));
+  }
+
+  Future<String> _encrypt(Map<String, dynamic> frame) async {
+    final key = _encKey!;
+    final box = await _aes.encrypt(utf8.encode(jsonEncode(frame)), secretKey: key);
+    return jsonEncode({
+      'type': 'enc',
+      'iv': base64Encode(box.nonce),
+      'tag': base64Encode(box.mac.bytes),
+      'data': base64Encode(box.cipherText),
+    });
+  }
+
+  /// `enc` 帧 → 明文帧（未启用加密/解密失败返回 null）。
+  Future<Map<String, dynamic>?> _unwrap(Map<String, dynamic> j) async {
+    if (j['type'] != 'enc') return j;
+    final key = _encKey;
+    if (key == null) {
+      _error = '连接器要求加密（--secret）——请填入相同的 secret 后重连';
+      notifyListeners();
+      return null;
+    }
+    try {
+      final clear = await _aes.decrypt(
+        SecretBox(
+          base64Decode(j['data'].toString()),
+          nonce: base64Decode(j['iv'].toString()),
+          mac: Mac(base64Decode(j['tag'].toString())),
+        ),
+        secretKey: key,
+      );
+      final decoded = jsonDecode(utf8.decode(clear));
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null; // secret 不匹配 / 帧损坏：静默丢帧（连接器日志可见）
+    }
   }
 
   /// 刷新会话列表。
   void refreshSessions() => _send({'type': 'list'});
 
   /// 打开会话（session/load 重放）。
-  void openSession(String sessionId) =>
-      _send({'type': 'open', 'sessionId': sessionId});
+  /// 当前打开的会话（prompt 输入行的目标；复测 #15 项 5/6）。
+  String? activeSessionId;
+
+  void openSession(String sessionId) {
+    activeSessionId = sessionId;
+    _send({'type': 'open', 'sessionId': sessionId});
+  }
 
   /// 发言。
   void sendPrompt(String sessionId, String text) =>
@@ -122,7 +195,7 @@ class AgyConnectorClient extends ChangeNotifier {
   void answerApproval(String id, String optionId) =>
       _send({'type': 'approval_answer', 'id': id, 'optionId': optionId});
 
-  void _onFrame(String data) {
+  void _onFrame(String data) async {
     Map<String, dynamic> j;
     try {
       final decoded = jsonDecode(data);
@@ -131,7 +204,9 @@ class AgyConnectorClient extends ChangeNotifier {
     } catch (_) {
       return;
     }
-    switch (j['type']) {
+    final frame = await _unwrap(j);
+    if (frame == null) return;
+    switch (frame['type']) {
       case 'auth_ok':
         state = ConnectorState.ready;
         refreshSessions();
@@ -140,24 +215,24 @@ class AgyConnectorClient extends ChangeNotifier {
         _error = 'token 被拒绝';
       case 'sessions':
         sessions = [
-          if (j['items'] is List)
-            for (final s in j['items'] as List)
+          if (frame['items'] is List)
+            for (final s in frame['items'] as List)
               if (s is Map) AgySession.fromMap(Map<String, dynamic>.from(s)),
         ];
       case 'turn':
-        final sid = j['sessionId']?.toString() ?? '';
+        final sid = frame['sessionId']?.toString() ?? '';
         final buf = _live.putIfAbsent(sid, StringBuffer.new);
-        buf.write(j['text']?.toString() ?? '');
+        buf.write(frame['text']?.toString() ?? '');
       case 'turn_end':
-        _live.remove(j['sessionId']?.toString());
+        _live.remove(frame['sessionId']?.toString());
       case 'approval':
         approvals.add(AgyApproval(
-          id: j['id']?.toString() ?? '',
-          title: j['title']?.toString() ?? '请求批准',
-          body: j['body']?.toString() ?? '',
+          id: frame['id']?.toString() ?? '',
+          title: frame['title']?.toString() ?? '请求批准',
+          body: frame['body']?.toString() ?? '',
           options: [
-            if (j['options'] is List)
-              for (final o in j['options'] as List)
+            if (frame['options'] is List)
+              for (final o in frame['options'] as List)
                 if (o is Map)
                   AgyOption(
                     id: o['id']?.toString() ?? '',
@@ -166,10 +241,10 @@ class AgyConnectorClient extends ChangeNotifier {
           ],
         ));
       case 'approval_done':
-        approvals.removeWhere((a) => a.id == j['id']?.toString());
+        approvals.removeWhere((a) => a.id == frame['id']?.toString());
       case 'usage':
-        final f = (j['fiveHourPct'] as num?)?.toInt();
-        final w = (j['weekPct'] as num?)?.toInt();
+        final f = (frame['fiveHourPct'] as num?)?.toInt();
+        final w = (frame['weekPct'] as num?)?.toInt();
         if (f != null && w != null) usage = (fiveHourPct: f, weekPct: w);
     }
     notifyListeners();

@@ -14,6 +14,7 @@ import '../mascot_media.dart';
 import '../mascots.dart';
 import '../portal_button.dart';
 import '../toast.dart';
+import '../voice_input.dart';
 import '../widgets/glm_gauge.dart';
 
 /// 守岸人 · VCP 交流 —— 按「最初始只有 VCP 时」的视觉还原。
@@ -166,8 +167,7 @@ class _VcpShellState extends State<VcpShell> {
     setState(() {
       _sending = true;
       _input.clear();
-    });
-    try {
+    });    try {
       await _bridge.send(text);
       if (mounted) setState(() => _error = null);
     } catch (e) {
@@ -627,6 +627,12 @@ class _VcpShellState extends State<VcpShell> {
 
   // ═══════════════ 输入栏（复测 #5：打断按钮移到此处） ═══════════════
 
+  /// 复测 #15 项 5：语音输入（共享 SkVoice；识别结果填输入框，不自动发送）。
+  Future<void> _voice() async {
+    await SkVoice.toggle(_input, onError: _toast);
+    if (mounted) setState(() {});
+  }
+
   Widget _inputBar(BuildContext context) {
     // 复测 #6（第三轮）：Scaffold 已改 resizeToAvoidBottomInset:false（背景
     // 不再随键盘收缩上移）——输入栏自己垫 viewInsets，浮在键盘上方。
@@ -659,6 +665,32 @@ class _VcpShellState extends State<VcpShell> {
                   contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                 ),
               ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          // 复测 #15 项 5：语音输入
+          BouncyPress(
+            scale: 0.88,
+            onTap: _voice,
+            child: Container(
+              width: 40,
+              height: 44,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(13),
+                color: SkVoice.isListening
+                    ? cyan.withValues(alpha: 0.16)
+                    : Colors.white.withValues(alpha: 0.05),
+                border: Border.all(
+                    color: SkVoice.isListening
+                        ? cyan.withValues(alpha: 0.6)
+                        : cyan.withValues(alpha: 0.25),
+                    width: 0.8),
+              ),
+              child: Icon(
+                  SkVoice.isListening ? Icons.mic_rounded : Icons.mic_none_rounded,
+                  size: 19,
+                  color: SkVoice.isListening ? cyan : const Color(0xFF9FC6E8)),
             ),
           ),
           const SizedBox(width: 8),

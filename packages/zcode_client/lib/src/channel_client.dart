@@ -39,6 +39,10 @@ class ZChannel {
   static const usageStats = 'usage-stats';
   static const modelSelection = 'model-selection';
   static const offPeakTask = 'off-peak-task';
+
+  // 复测 #15（D7e 白名单实证）：git（分支选择）与 prompt-attachment-transfer
+  // 之外的附件走 zcode-agent 面，无需新通道。
+  static const git = 'git';
 }
 
 /// 通道 RPC 客户端。

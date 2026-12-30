@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
 import 'package:zcode_client/zcode_client.dart';
@@ -78,6 +79,10 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   final List<Map<String, dynamic>> _stagedIndexFrames = [];
   int _indexSeq = 0;
   String? _indexLogEpoch;
+
+  /// 复测 #15 项 1a：订阅成功时刻 + snapshot 是否已到（看门狗 8s 强制 resync）。
+  DateTime? _indexSubscribedAt;
+  bool _indexSnapshotSeen = false;
   void Function()? _indexListenCancel;
   void Function()? _convListenCancel;
   Timer? _v4Watchdog;
@@ -756,6 +761,10 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
       _setStatus(_statusN.value.copyWith(clearDetail: true, detail: '桌面端没有打开的工作区——在桌面端打开一个文件夹后再试'));
       return;
     }
+    // 复测 #15 项 1a/2：**全部工作区**留档——侧边栏工作区选择器的数据源
+    // （桌面会话按工作区隔离，只桥一个工作区 = 只能看到它的会话；
+    // 切换 = 断开当前桥 → 对新工作区重开桥 → 重新引导列表）。
+    _workspaces = workspaces;
     // 选工作区：桌面端当前所在（initialViewState）优先 → 可桥接的 → 第一个
     final initial = result['initialViewState'];
     final preferredKey = initial is Map
@@ -774,6 +783,157 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     _activeWorkspaceKey = zcodeWorkspaceKey(ws);
     _logLine('workspace → ${ws['label'] ?? _activeWorkspaceKey}（key=$_activeWorkspaceKey）');
     await _openBridge(gen);
+  }
+
+  /// 引导拿到的桌面工作区全集（复测 #15 项 1a：工作区选择器数据源）。
+  List<Map<String, dynamic>> _workspaces = const [];
+  List<Map<String, dynamic>> get workspaces => _workspaces;
+
+  /// 当前桥接的工作区（侧边栏工作区选择器回显）。
+  Map<String, dynamic>? get activeWorkspace => _activeWorkspace;
+
+  /// 当前桥接工作区的 key（Shell 检测工作区切换用）。
+  String? get activeWorkspaceKey => _activeWorkspaceKey;
+
+  /// 切换工作区（复测 #15 项 1a/2）：换目标 → 桥重开（新桥代数使旧流程
+  /// 自毁）→ 引导链对新工作区重跑（bootstrap 不需要重发——桌面工作区列表
+  /// 不变；直接 _openBridge → _afterBridge 重新拉列表/订阅）。
+  Future<void> switchWorkspace(Map<String, dynamic> ws) async {
+    final key = zcodeWorkspaceKey(ws);
+    if (key.isEmpty || key == _activeWorkspaceKey) return;
+    if (!_canBridge(ws)) {
+      throw StateError('该工作区缺少 identity/remoteSessionId，无法从手机桥接');
+    }
+    _logLine('workspace switch → ${ws['label'] ?? key}');
+    _activeWorkspace = ws;
+    _activeWorkspaceKey = key;
+    // 换工作区后旧工作区的行缓存与 V4 会话态全部作废
+    //（_v4Sessions 不清的话 _resubscribeConversations 会把旧工作区的
+    // sessionId 拿到新 scope 下重订——桌面必拒，徒增 AgentErrorEvent 噪声）
+    _sessionRows.clear();
+    _taskIds.clear();
+    _v4Sessions.clear();
+    _linkGen++;
+    final gen = _linkGen;
+    unawaited(_openBridge(gen));
+  }
+
+  /// 本地分支列表（复测 #15 项 2：分支选择，git 通道在移动桥白名单内）。
+  /// 返回 (分支名列表, 错误文案)；桌面未装 git / 非仓库时给精确错误。
+  Future<(List<String>, String?)> listBranches() async {
+    final ws = _activeWorkspace;
+    final path = ws?['workspacePath']?.toString() ?? '';
+    if (path.isEmpty) return (<String>[], '当前工作区没有本地路径');
+    final (r, err) = await _serviceCallE(ZChannel.git, 'getLocalBranches', [
+      {'workspacePath': path}
+    ], const Duration(seconds: 10));
+    if (err != null) return (<String>[], err);
+    final out = <String>[];
+    if (r is Map) {
+      final branches = r['branches'];
+      if (branches is List) {
+        for (final b in branches) {
+          if (b is Map && b['name'] != null) {
+            out.add(b['name'].toString());
+          } else if (b is String) {
+            out.add(b);
+          }
+        }
+      }
+      final head = r['headRefName']?.toString() ?? r['head']?.toString();
+      if (head != null && head.isNotEmpty && !out.contains(head)) {
+        out.insert(0, head);
+      }
+    }
+    return (out, out.isEmpty ? '桌面端未返回分支（非 git 仓库或 git 不可用）' : null);
+  }
+
+  /// 切换分支（git.switchBranch{workspacePath,targetBranchName}，尽力而为）。
+  Future<void> switchBranch(String branch) async {
+    final ws = _activeWorkspace;
+    final path = ws?['workspacePath']?.toString() ?? '';
+    if (path.isEmpty) throw StateError('当前工作区没有本地路径');
+    final (_, err) = await _serviceCallE(ZChannel.git, 'switchBranch', [
+      {'workspacePath': path, 'targetBranchName': branch}
+    ], const Duration(seconds: 15));
+    if (err != null) throw StateError(err);
+  }
+
+  // ---- 斜杠命令（复测 #15 项 2：workspace-config 订阅）----
+
+  /// workspace-config 推送的 slashCommands（name/description 投影）。
+  final List<Map<String, String>> _slashCommands = [];
+  List<Map<String, String>> get slashCommands => List.unmodifiable(_slashCommands);
+  void Function()? _wsConfigListenCancel;
+  String? _wsConfigSubscription;
+
+  Future<void> _subscribeWorkspaceConfig(int gen) async {
+    final ch = _channel;
+    if (ch == null) return;
+    _wsConfigListenCancel?.call();
+    _wsConfigListenCancel = ch.addEventListener(
+        ZChannel.zcodeAgent, V4Const.eWorkspaceConfigFrame, _onWorkspaceConfigFrame,
+        arg: _sessionsIndexScope);
+    try {
+      final ack = await ch.call(ZChannel.zcodeAgent, V4Const.cSubscribeWorkspaceConfig,
+          [_sessionsIndexScope], timeout: const Duration(seconds: 60));
+      final ackMap = ack is Map ? ack : const {};
+      _wsConfigSubscription =
+          (ackMap['ack'] as Map?)?['subscriptionId']?.toString();
+      _logLine('workspace-config sub=$_wsConfigSubscription');
+    } catch (e) {
+      _logLine('workspace-config 订阅失败（斜杠命令面板退化为静态表）：$e');
+    }
+  }
+
+  void _onWorkspaceConfigFrame(Object? data) {
+    if (data is! Map) return;
+    final wire = Map<String, dynamic>.from(data);
+    Map<String, dynamic>? inner;
+    if (wire['kind'] == 'complete' && wire['frame'] is Map<String, dynamic>) {
+      inner = wire['frame'] as Map<String, dynamic>;
+    } else if (wire['kind'] == 'fragment') {
+      inner = _wireAssembler.ingest(wire);
+    }
+    if (inner == null) return;
+    if (_wsConfigSubscription != null &&
+        inner['subscriptionId'] != _wsConfigSubscription) {
+      return;
+    }
+    final payload = inner['payload'];
+    Map<String, dynamic>? config;
+    if (payload is Map) {
+      final p = Map<String, dynamic>.from(payload);
+      // §5.4：snapshot = mJ{…,config:fJ}；delta = {op:"config.updated",config:fJ}；
+      // fJ = {configOptions,slashCommands}
+      if (p['kind'] == 'snapshot') {
+        final s = p['snapshot'];
+        if (s is Map) {
+          final cfg = s['config'];
+          if (cfg is Map) config = Map<String, dynamic>.from(cfg);
+        }
+      } else if (p['op'] == 'config.updated') {
+        final c = p['config'];
+        if (c is Map) config = Map<String, dynamic>.from(c);
+      }
+    }
+    final cmds = config?['slashCommands'];
+    if (cmds is List) {
+      final out = <Map<String, String>>[];
+      for (final c in cmds) {
+        if (c is! Map) continue;
+        final name = c['name']?.toString() ?? c['id']?.toString() ?? '';
+        if (name.isEmpty) continue;
+        out.add({
+          'name': name,
+          'description': c['description']?.toString() ?? c['hint']?.toString() ?? '',
+        });
+      }
+      _slashCommands
+        ..clear()
+        ..addAll(out);
+      notifyListeners();
+    }
   }
 
   /// 远程工作区必须同时具备 identity 与 remoteSessionId 才能开桥（官方 web `canBridge`）。
@@ -899,6 +1059,8 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     _startWatchdog();
     unawaited(_subscribeSessionsIndex(gen));
     unawaited(_resubscribeConversations());
+    // 复测 #15 项 2：workspace-config（斜杠命令面板数据源），失败不影响主链
+    unawaited(_subscribeWorkspaceConfig(gen));
   }
 
   /// 任务列表 —— 会话列表的**主来源**：`zcode-task.listTasks`（不依赖存活运行时）。
@@ -1075,6 +1237,8 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
         if (subId == null) throw StateError('missing ack.subscriptionId');
         _sessionsIndexSubscription = subId;
         _indexSeq = 0;
+        _indexSubscribedAt = DateTime.now();
+        _indexSnapshotSeen = false;
         _indexLogEpoch = (ackMap['ack'] as Map?)?['logEpoch']?.toString();
         _step('sessions-index', ZcodeLinkState.ok,
             'sub=$subId${policy == null ? '' : '（$policy）'}');
@@ -1115,13 +1279,22 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     }
   }
 
-  /// 看门狗：桥就绪但索引订阅未建立 → 重试；60s 无帧 → 刷新任务列表。
+  /// 看门狗：桥就绪但索引订阅未建立 → 重试；订阅建立却**迟迟没有 snapshot**
+  /// → 强制 resync（复测 #15 项 1a：只拿到部分会话/零会话的兜底）；60s 无帧
+  /// → 刷新任务列表。
   void _startWatchdog() {
     _v4Watchdog?.cancel();
     _v4Watchdog = Timer.periodic(const Duration(seconds: 30), (_) {
       if (_disposed || _linkPhase != 'ready') return;
       if (_sessionsIndexSubscription == null && _channel != null) {
         unawaited(_subscribeSessionsIndex(_linkGen));
+      } else if (_sessionsIndexSubscription != null &&
+          !_indexSnapshotSeen &&
+          _indexSubscribedAt != null &&
+          DateTime.now().difference(_indexSubscribedAt!) >
+              const Duration(seconds: 8)) {
+        _logLine('索引订阅 8s 无 snapshot → 强制 resync');
+        unawaited(_resyncSessions());
       } else if (_v4Sessions.values.every((s) =>
           DateTime.now().difference(s.lastFrameAt).inSeconds >= 60)) {
         unawaited(_refreshTaskList());
@@ -1145,8 +1318,14 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     _convListenCancel = null;
     _offPeakListenCancel?.call();
     _offPeakListenCancel = null;
+    _wsConfigListenCancel?.call();
+    _wsConfigListenCancel = null;
+    _wsConfigSubscription = null;
+    _slashCommands.clear();
     _offPeakTasks.clear();
     _sessionsIndexSubscription = null;
+    _indexSubscribedAt = null;
+    _indexSnapshotSeen = false;
     _stagedIndexFrames.clear();
     _stagedConvFrames.clear();
     _pendingBridgePayloads.clear();
@@ -1239,6 +1418,7 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     if (frame.isSnapshot) {
       _indexSeq = frame.seqRange?.toSeq ?? _indexSeq;
       _indexLogEpoch = inner['logEpoch']?.toString() ?? _indexLogEpoch;
+      _indexSnapshotSeen = true;
       _onSessionsIndexFrame(frame);
       return;
     }
@@ -1442,20 +1622,23 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
         if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
         return b.lastActivityAt.compareTo(a.lastActivityAt);
       });
+    // 复测 #15 项 1a：归档会话**保留在列表里**（带 archived 标记），由 UI
+    // 侧「显示归档」开关决定可见性——旧的硬过滤 = 「归档会话手机上永远
+    // 找不回」，正是「会话没全同步」观感的来源之一。
     return [
       for (final r in rows)
-        if (!r.archived)
-          AgentSessionSummary(
-            platform: platform,
-            sessionId: r.sessionId,
-            title: r.title,
-            subtitle: r.lastPreview,
-            status: _phaseStatus(r.phase),
-            lastActiveAt: r.lastActivityAt,
-            running: r.phase == 'running' ||
-                r.phase == 'prewarming' ||
-                r.phase == 'busy',
-          ),
+        AgentSessionSummary(
+          platform: platform,
+          sessionId: r.sessionId,
+          title: r.title,
+          subtitle: r.lastPreview,
+          status: _phaseStatus(r.phase),
+          lastActiveAt: r.lastActivityAt,
+          running: r.phase == 'running' ||
+              r.phase == 'prewarming' ||
+              r.phase == 'busy',
+          archived: r.archived,
+        ),
     ];
   }
 
@@ -1582,13 +1765,22 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
   /// 新建会话并发送第一条消息，返回**新会话 id**（§9.4 命令结果 union：
   /// `{type:"createSession", sessionId}` —— 复测 #0：App 端新建对话后
   /// 立即打开它，不再停在「空对话无输入框」的界面）。
-  Future<String?> createSessionWithText(String text) async {
+  ///
+  /// [attachments] 复测 #15 项 1b：附件随首条消息发送。协议顺序 = create
+  /// （不带 firstInput，附件需要已存在的 sessionId）→ 三段式上传 →
+  /// sendText(text+refs)——UI 语义仍是「一条消息带附件」，只是协议上
+  /// 拆成原子序列。
+  Future<String?> createSessionWithText(String text,
+      {List<PendingAttachment>? attachments}) async {
     final key = _activeWorkspaceKey;
     if (key == null) throw StateError('工作区桥未就绪');
+    final hasFiles = attachments != null && attachments.isNotEmpty;
     final ack = await _command(
         null,
         V4Commands.createSession,
-        V4Commands.createSessionPayload(workspaceId: key, text: text));
+        // 附件-only 或空正文：不带 firstInput（避免桌面出现空用户消息行）
+        V4Commands.createSessionPayload(
+            workspaceId: key, text: (hasFiles || text.isEmpty) ? null : text));
     String? sid;
     final result = ack.raw['result'];
     if (result is Map) {
@@ -1600,25 +1792,123 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
       unawaited(_refreshTaskList());
       return null;
     }
+    if (hasFiles) {
+      final refs = <Map<String, dynamic>>[
+        for (final a in attachments) await uploadAttachment(sid, a)
+      ];
+      await _command(sid, V4Commands.sendText,
+          V4Commands.sendTextPayload(text, attachments: refs));
+    }
     _logLine('createSession → $sid');
     await openSession(sid);
     return sid;
   }
+
+  /// 发送一个已构造好的 sendText envelope（附件 + 引用等组合场景用）。
+  Future<void> sendRawText(String sessionId, Map<String, dynamic> payload) =>
+      _command(sessionId, V4Commands.sendText, payload);
 
   @override
   Future<void> sendMessage(String sessionId, String text,
       {List<PendingAttachment>? attachments}) async {
     if (_activeWorkspaceKey == null) throw StateError('工作区桥未就绪');
     // 无会话 → createSession（sessionId 必须为 null，宿主 schema `sessionId: nullable`）
-    final isNew = sessionId.isEmpty;
-    if (isNew) {
-      await _command(null, V4Commands.createSession,
-          V4Commands.createSessionPayload(
-              workspaceId: _activeWorkspaceKey!, text: text));
+    if (sessionId.isEmpty) {
+      // 附件需要已存在的 sessionId（begin/chunk 入参带 sessionId）——
+      // 复用 createSessionWithText 的 create→upload→sendText 原子序列
+      await createSessionWithText(text, attachments: attachments);
       return;
     }
+    final refs = await _uploadAll(sessionId, attachments);
     await _command(sessionId, V4Commands.sendText,
-        V4Commands.sendTextPayload(text));
+        V4Commands.sendTextPayload(text, attachments: refs));
+  }
+
+  /// 待上传附件 → 三段式上传 → cc 引用列表（任一失败抛错，调用方提示）。
+  Future<List<Map<String, dynamic>>> _uploadAll(
+      String sessionId, List<PendingAttachment>? attachments) async {
+    if (attachments == null || attachments.isEmpty) return const [];
+    final out = <Map<String, dynamic>>[];
+    for (final a in attachments) {
+      out.add(await uploadAttachment(sessionId, a));
+    }
+    return out;
+  }
+
+  /// 附件三段式上传（复测 #15 项 1b；§14：begin→chunk 384KB→commit→ref）。
+  ///
+  /// ZCode 通道面只收字节——调用方先把文件读进内存（`PendingAttachment.bytes`）。
+  Future<Map<String, dynamic>> uploadAttachment(
+      String sessionId, PendingAttachment attachment) async {
+    final ch = _channel;
+    if (ch == null) throw StateError('工作区桥未就绪');
+    final bytes = attachment.bytes;
+    if (bytes == null) {
+      throw StateError('附件缺原始字节（ZCode 需先读入内存再上传）');
+    }
+    if (bytes.length > V4Attachment.maxBytes) {
+      throw StateError('附件超过桌面端 20MB 上限');
+    }
+    final uploadId = 'up-${_newId('f', 8).split('-').last}';
+    final name = attachment.name ?? attachment.path.split(RegExp(r'[\\/]')).last;
+    final mime = attachment.mime ?? 'application/octet-stream';
+    final checksum = 'sha256:${sha256.convert(bytes).toString()}';
+    final scope = _sessionsIndexScope;
+    final begin = await ch.call(ZChannel.zcodeAgent, V4Const.cAttachmentBegin, [
+      V4Commands.attachmentBegin(
+          scope: scope,
+          sessionId: sessionId,
+          uploadId: uploadId,
+          fileName: name,
+          mime: mime,
+          totalBytes: bytes.length,
+          checksum: checksum)
+    ], timeout: const Duration(seconds: 30));
+    // begin 返回 {uploadId,state:"staging"|"committed",nextChunkIndex,ref?}：
+    // committed = checksum 命中秒传（断点/重复上传），无需再传 chunk。
+    final bMap = begin is Map ? begin : const {};
+    if (bMap['state']?.toString() != 'committed') {
+      var next = (bMap['nextChunkIndex'] is num)
+          ? (bMap['nextChunkIndex'] as num).toInt()
+          : 0;
+      final chunks = V4Attachment.chunksFor(bytes.length);
+      if (chunks > V4Attachment.maxChunks) {
+        throw StateError('附件分片数超桌面端上限（64）');
+      }
+      for (var i = next; i < chunks; i++) {
+        final start = i * V4Attachment.chunkBytes;
+        final end = min(start + V4Attachment.chunkBytes, bytes.length);
+        final r = await ch.call(
+            ZChannel.zcodeAgent,
+            V4Const.cAttachmentChunk,
+            [
+              V4Commands.attachmentChunk(
+                  scope: scope,
+                  sessionId: sessionId,
+                  uploadId: uploadId,
+                  chunkIndex: i,
+                  dataBase64: base64Encode(bytes.sublist(start, end)))
+            ],
+            timeout: const Duration(seconds: 60));
+        final expect = (r is Map ? r['nextChunkIndex'] : null);
+        if (expect is! num || expect.toInt() != i + 1) {
+          throw StateError('附件上传进度异常（chunk $i → next=$expect）');
+        }
+        next = expect.toInt();
+      }
+    }
+    final commit = await ch.call(
+        ZChannel.zcodeAgent,
+        V4Const.cAttachmentCommit,
+        [V4Commands.attachmentFinish(scope: scope, sessionId: sessionId, uploadId: uploadId)],
+        timeout: const Duration(seconds: 30));
+    final ref = commit is Map ? commit['ref']?.toString() : null;
+    if (ref == null || ref.isEmpty) {
+      throw StateError('附件 commit 未返回 ref');
+    }
+    _logLine('attachment ok：$name（${bytes.length}B）→ ref=$ref');
+    return V4Commands.attachmentRef(
+        ref: ref, fileName: name, mime: mime, bytes: bytes.length);
   }
 
   @override
@@ -1810,13 +2100,33 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     return r;
   }
 
-  /// 额度快照（usage-stats.getEntitlementSnapshot）：remaining{count,percentage,
-  /// nextResetTime} + subscription{productName...} —— ZCode Shell 油条数据源。
+  /// 额度快照（usage-stats.getEntitlementSnapshot）。
+  ///
+  /// 复测 #15 项 4 取证结论（桌面 4.2.1 bundle）：这条通道**就是桌面额度
+  /// 真身所在层**——`usage-stats` 与 `coding-plan-subscription` 都在移动桥
+  /// 白名单 D7e 内；终端面（zcode-agent 大对象）全部 ~110 个方法逐一枚举
+  /// **没有任何额度/套餐方法**。返回形状（getSnapshotForRequest 逐字）：
+  /// ```
+  /// {generatedAt, authenticated:true,
+  ///  unavailableReason?: "no_plan"|"unavailable"|"not_configured",
+  ///  remaining?: {count,isShow,percentage,nextResetTime}|null,
+  ///  subscription, quota:{level,limits}|null, mcpQuota}
+  /// ```
+  /// 「额度不可用」的来源 = 桌面账号层如实上报（桌面未登录编码套餐/未配置
+  /// BigModel Key 时 unavailableReason=not_configured / no_plan），不是接错
+  /// 层——桌面端同状态下同样显示为空。修复 = 错误透传 + 原因精确转译 +
+  /// 空态说明（UI 侧），不再把 RPC 失败与「桌面说没有」混为同一个文案。
+  Future<(Map<String, dynamic>?, String?)> usageEntitlementE() async {
+    final (r, err) = await _serviceCallE(
+        ZChannel.usageStats, 'getEntitlementSnapshot', [const {}]);
+    if (err != null) return (null, err);
+    return (r is Map ? Map<String, dynamic>.from(r) : null,
+        r == null ? '桌面端返回了空额度快照' : null);
+  }
+
   Future<Map<String, dynamic>?> usageEntitlement() async {
-    final r = await _serviceCall(ZChannel.usageStats, 'getEntitlementSnapshot', [
-      const {}
-    ]);
-    return r is Map ? Map<String, dynamic>.from(r) : null;
+    final (r, _) = await usageEntitlementE();
+    return r;
   }
 
   /// 模型目录（model-selection.getView）：providers[].models[]（过滤 hidden）。

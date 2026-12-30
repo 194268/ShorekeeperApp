@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
@@ -17,6 +18,22 @@ import '../mascot_media.dart';
 import '../mascots.dart';
 import '../portal_button.dart';
 import '../toast.dart';
+import '../voice_input.dart';
+
+/// 复测 #15 项 2：底部快捷能力入口（对照桌面端 composer 下方的快捷卡）。
+/// 点按 = 模板填入输入框（用户补充后发送）；闲时任务直接开任务面板。
+const List<(String, String, IconData)> _quickCapabilities = [
+  ('周报总结', '总结本周的工作：翻看本周会话与改动，写一份周报（分「本周完成 / 数据要点 / 下周计划」三节，中文，300 字内）', Icons.assessment_outlined),
+  ('报错修复', '排查并修复当前工作区里的报错：先复现、定位根因、给出最小修复，并说明验证方式', Icons.bug_report_outlined),
+  ('PPT 制作', '根据我的要求制作一份 PPT 大纲（页数、每页标题与要点、建议配图），输出 markdown', Icons.slideshow_outlined),
+];
+
+/// workspace-config 未同步时的兜底命令表（面板内会明示来源）。
+const List<({String name, String desc})> _fallbackCommands = [
+  (name: 'compact', desc: '压缩上下文'),
+  (name: 'model', desc: '切换模型'),
+  (name: 'review', desc: '审查当前改动'),
+];
 
 /// ZCode 平台 Shell —— 「黑猫狐狸娘」GLM 娘的墨黑领域。
 ///
@@ -44,6 +61,10 @@ class _ZcodeShellState extends State<ZcodeShell> {
   final _scaffold = GlobalKey<ScaffoldState>();
 
   String? _active; // 当前打开的 V4 会话
+
+  /// 复测 #15 项 1a：最近一次看到的工作区 key——变了 = 用户切换了工作区，
+  /// 旧会话 id 属于旧工作区 → 回空对话视图（防「切了工作区还停在旧会话」）。
+  String? _lastWsKey;
 
   @override
   void initState() {
@@ -108,16 +129,33 @@ class _ZcodeShellState extends State<ZcodeShell> {
         ),
         appBar: _chrome(),
         body: TechFlowClock(
-        child: ValueListenableBuilder(
-          valueListenable: zc.status,
-          builder: (context, status, _) {
-            final logged = status.auth == AuthState.authenticated || zc.hasJwt;
-            if (!logged) return _LoginView(controller: widget.controller, onToast: _toast);
-            return _WorkspaceView(
-              controller: widget.controller,
-              onToast: _toast,
-              active: _active,
-              setActive: (s) => setState(() => _active = s),
+        child: AnimatedBuilder(
+          animation: zc,
+          builder: (context, _) {
+            // 工作区切换检测（含桥重建后的 key 变化）：旧会话回空对话
+            final wsKey = zc.activeWorkspaceKey;
+            if (_lastWsKey != null &&
+                wsKey != null &&
+                wsKey != _lastWsKey &&
+                _active != null) {
+              _active = null;
+            }
+            if (wsKey != null) _lastWsKey = wsKey;
+            return ValueListenableBuilder(
+              valueListenable: zc.status,
+              builder: (context, status, _) {
+                final logged =
+                    status.auth == AuthState.authenticated || zc.hasJwt;
+                if (!logged) {
+                  return _LoginView(controller: widget.controller, onToast: _toast);
+                }
+                return _WorkspaceView(
+                  controller: widget.controller,
+                  onToast: _toast,
+                  active: _active,
+                  setActive: (s) => setState(() => _active = s),
+                );
+              },
             );
           },
         ),
@@ -400,6 +438,10 @@ class _ZcodeSidebar extends StatefulWidget {
 class _ZcodeSidebarState extends State<_ZcodeSidebar> {
   String _query = '';
 
+  /// 复测 #15 项 1a：归档会话开关（默认关——对齐桌面默认视图，但归档
+  /// 会话手机上找得回来了，不再「永远消失」）。
+  bool _showArchived = false;
+
   ZcodeAdapter get zc => widget.controller.zcode;
 
   @override
@@ -449,6 +491,98 @@ class _ZcodeSidebarState extends State<_ZcodeSidebar> {
                 ],
               ),
             ),
+            // 复测 #15 项 1a/2：工作区选择行（对照桌面左上角工作区选择器）
+            // + 归档开关。点工作区行 → 工作区/分支 sheet。
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () => _showWorkspaceBranchSheet(
+                          context, zc, widget.onToast),
+                      child: Container(
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(10),
+                          color: Colors.white.withValues(alpha: 0.04),
+                          border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.1), width: 0.7),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.folder_outlined,
+                                size: 15, color: Tech.inkDim),
+                            const SizedBox(width: 7),
+                            Expanded(
+                              child: AnimatedBuilder(
+                                animation: zc,
+                                builder: (context, _) => Text(
+                                  zc.activeWorkspace?['label']?.toString() ??
+                                      '选择工作区',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      color: Tech.inkDim, fontSize: 12),
+                                ),
+                              ),
+                            ),
+                            const Icon(Icons.expand_more_rounded,
+                                size: 15, color: Tech.inkFaint),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  // 归档开关
+                  InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () {
+                      setState(() => _showArchived = !_showArchived);
+                      if (_showArchived) {
+                        // 归档行来自 listArchivedTasks——打开开关时补一次刷新
+                        widget.controller.refreshSessions();
+                      }
+                    },
+                    child: Container(
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 9),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(10),
+                        color: _showArchived
+                            ? const Color(0xFF38BDF8).withValues(alpha: 0.12)
+                            : Colors.white.withValues(alpha: 0.04),
+                        border: Border.all(
+                            color: _showArchived
+                                ? const Color(0x6638BDF8)
+                                : Colors.white.withValues(alpha: 0.1),
+                            width: 0.7),
+                      ),
+                      child: Row(children: [
+                        Icon(
+                            _showArchived
+                                ? Icons.inventory_2_rounded
+                                : Icons.inventory_2_outlined,
+                            size: 14,
+                            color: _showArchived
+                                ? const Color(0xFF38BDF8)
+                                : Tech.inkDim),
+                        const SizedBox(width: 5),
+                        Text('归档',
+                            style: TextStyle(
+                                color: _showArchived
+                                    ? const Color(0xFF38BDF8)
+                                    : Tech.inkDim,
+                                fontSize: 11.5)),
+                      ]),
+                    ),
+                  ),
+                ],
+              ),
+            ),
             // 搜索（本地标题过滤）
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
@@ -471,6 +605,8 @@ class _ZcodeSidebarState extends State<_ZcodeSidebar> {
                 builder: (context, _) {
                   final list = widget.controller.sessions
                       .where((s) => s.platform == AgentPlatform.zcode)
+                      // 复测 #15 项 1a：归档会话按开关过滤（数据源里已带上标记）
+                      .where((s) => _showArchived || !s.archived)
                       .where((s) =>
                           _query.trim().isEmpty ||
                           s.title.toLowerCase().contains(_query.trim().toLowerCase()))
@@ -790,6 +926,9 @@ class _EmptyChatState extends State<_EmptyChat> {
   final _input = TextEditingController();
   bool _sending = false;
 
+  /// 复测 #15 项 1b：新对话也支持附件（createSession.firstInput.attachments）。
+  final List<PendingAttachment> _pendingFiles = [];
+
   @override
   void dispose() {
     _input.dispose();
@@ -798,11 +937,18 @@ class _EmptyChatState extends State<_EmptyChat> {
 
   Future<void> _send() async {
     final t = _input.text.trim();
-    if (t.isEmpty || _sending) return;
+    if ((t.isEmpty && _pendingFiles.isEmpty) || _sending) return;
     setState(() => _sending = true);
     _input.clear();
+    final files = List<PendingAttachment>.from(_pendingFiles);
+    setState(() => _pendingFiles.clear());
     try {
-      final sid = await widget.zc.createSessionWithText(t);
+      // 复测 #15 项 1b：附件随 createSession.firstInput 一步走（桌面同款，
+      // 不存在「先建会话再传附件」的两段竞态）。
+      final sid = await widget.zc.createSessionWithText(
+        t.isEmpty ? '（附件）' : t,
+        attachments: files,
+      );
       if (!mounted) return;
       if (sid != null) {
         widget.setActive(sid);
@@ -814,10 +960,130 @@ class _EmptyChatState extends State<_EmptyChat> {
       if (mounted) {
         widget.onToast('发送失败：$e');
         _input.text = t;
+        setState(() => _pendingFiles.addAll(files));
       }
     } finally {
       if (mounted) setState(() => _sending = false);
     }
+  }
+
+  Future<void> _pickAttachment() async {
+    final file = await openFile();
+    if (file == null) return;
+    if (_pendingFiles.length >= 9) {
+      widget.onToast('单条消息最多 9 个附件');
+      return;
+    }
+    try {
+      final bytes = await file.readAsBytes();
+      setState(() => _pendingFiles.add(PendingAttachment(
+          path: file.path, name: file.name, bytes: bytes)));
+    } catch (e) {
+      widget.onToast('读取文件失败：$e');
+    }
+  }
+
+  Future<void> _pickCommand() async {
+    final live = widget.zc.slashCommands;
+    final items = live.isNotEmpty
+        ? [for (final c in live) (name: c['name']!, desc: c['description'] ?? '')]
+        : _fallbackCommands;
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: Container(
+          constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(ctx).height * 0.62),
+          margin: const EdgeInsets.all(12),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            color: const Color(0xF60D0E10),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 0.8),
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+                child: Text(
+                    live.isEmpty ? '命令（桌面目录未同步——常用表）' : '命令与能力（桌面目录）',
+                    style: const TextStyle(
+                        color: Tech.ink, fontSize: 13.5, fontWeight: FontWeight.w600)),
+              ),
+              for (final c in items)
+                ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.terminal_rounded, size: 16, color: Tech.inkDim),
+                  title: Text('/${c.name}',
+                      style: const TextStyle(color: Tech.ink, fontSize: 12.5)),
+                  subtitle: c.desc.isEmpty
+                      ? null
+                      : Text(c.desc,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+                  onTap: () => Navigator.pop(ctx, c.name),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked != null && mounted) {
+      _input
+        ..text = '/$picked '
+        ..selection = TextSelection.collapsed(offset: picked.length + 2);
+    }
+  }
+
+  Future<void> _voice() async {
+    await SkVoice.toggle(_input, onError: widget.onToast);
+    if (mounted) setState(() {});
+  }
+
+  /// 新对话的快捷能力（与 V4ChatView 同表；闲时任务开面板）。
+  Widget _quickChipsRow() {
+    Widget entry(String label, IconData icon, VoidCallback onTap) => BouncyPress(
+          scale: 0.94,
+          onTap: onTap,
+          child: Container(
+            height: 27,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              color: Colors.white.withValues(alpha: 0.04),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.12), width: 0.7),
+            ),
+            child: Row(children: [
+              Icon(icon, size: 13, color: const Color(0xFF38BDF8)),
+              const SizedBox(width: 5),
+              Text(label, style: const TextStyle(color: Tech.inkDim, fontSize: 11)),
+            ]),
+          ),
+        );
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Row(
+        children: [
+          for (final (label, prompt, icon) in _quickCapabilities)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: entry(label, icon, () {
+                _input
+                  ..text = prompt
+                  ..selection = TextSelection.collapsed(offset: prompt.length);
+              }),
+            ),
+          entry('闲时任务', Icons.nightlight_round,
+              () => _showAutomationSheet(context, widget.zc, widget.onToast)),
+        ],
+      ),
+    );
   }
 
   @override
@@ -911,6 +1177,15 @@ class _EmptyChatState extends State<_EmptyChat> {
               onInterrupt: () {},
               running: false,
               busy: _sending,
+              // 复测 #15 项 1b/2：附件 / 命令 / 语音 / 快捷能力
+              // （@ 引用需要已打开的会话——空对话不挂，发首条后即可用）
+              attachments: _pendingFiles,
+              onRemoveAttachment: (i) => setState(() => _pendingFiles.removeAt(i)),
+              onPickAttachment: _pickAttachment,
+              onPickCommand: _pickCommand,
+              onVoice: _voice,
+              listening: SkVoice.isListening,
+              quickChips: _quickChipsRow(),
             ),
           ],
         );
@@ -946,6 +1221,9 @@ class _V4ChatViewState extends State<_V4ChatView> {
   /// （§9.3 conversationQuotes）。
   ({String text, String? senderName, DateTime? sentAt})? _quote;
 
+  /// 复测 #15 项 1b：待发送附件（选文件 → chip → 发送时三段式上传后引用）。
+  final List<PendingAttachment> _pendingFiles = [];
+
   ZcodeAdapter get zc => widget.controller.zcode;
 
   @override
@@ -964,12 +1242,25 @@ class _V4ChatViewState extends State<_V4ChatView> {
   }
 
   Future<void> _loadQuota() async {
-    final e = await zc.usageEntitlement();
+    final (e, err) = await zc.usageEntitlementE();
     if (!mounted) return;
     setState(() {
-      final remaining = e?['remaining'];
+      // 复测 #15 项 4：RPC 失败与「桌面如实上报无额度」分开呈现——
+      // unavailableReason ∈ no_plan|not_configured|unavailable（bundle
+      // getSnapshotForRequest 逐字），桌面同状态下也显示为空。
+      if (e == null) {
+        _quotaLine = '额度查询失败：${err ?? '未知'}（点按重试）';
+        return;
+      }
+      final remaining = e['remaining'];
       if (remaining is! Map) {
-        _quotaLine = e == null ? null : '额度不可用（${e['unavailableReason'] ?? '未知'}）';
+        final reason = e['unavailableReason']?.toString() ?? '';
+        _quotaLine = switch (reason) {
+          'no_plan' => '桌面端账号未订阅编码套餐——没有套餐额度可显示（桌面端同状态）',
+          'not_configured' => '桌面端未登录编码套餐或未配置 BigModel Key——桌面端登录后此处可显示',
+          'unavailable' => '桌面端用量服务暂不可用——稍后点按重试',
+          _ => '额度不可用（桌面端返回：${reason.isEmpty ? '无 remaining 字段' : reason}）',
+        };
         return;
       }
       final count = remaining['count'];
@@ -998,20 +1289,189 @@ class _V4ChatViewState extends State<_V4ChatView> {
 
   Future<void> _send() async {
     final t = _input.text.trim();
-    if (t.isEmpty) return;
+    if (t.isEmpty && _pendingFiles.isEmpty) return;
     _input.clear();
     final q = _quote;
-    setState(() => _quote = null);
+    final files = List<PendingAttachment>.from(_pendingFiles);
+    setState(() {
+      _quote = null;
+      _pendingFiles.clear();
+    });
     try {
       if (q != null) {
-        await zc.sendMessageWithQuotes(widget.sessionId, t, [q]);
+        // 引用 + 附件同发：引用走 conversationQuotes，附件走三段式
+        if (files.isEmpty) {
+          await zc.sendMessageWithQuotes(widget.sessionId, t, [q]);
+        } else {
+          final refs = [
+            for (final f in files) await zc.uploadAttachment(widget.sessionId, f)
+          ];
+          final envelope = V4Commands.sendTextPayloadWithQuotes(
+              t.isEmpty ? '（附件）' : t, [q]);
+          envelope['attachments'] = refs;
+          await zc.sendRawText(widget.sessionId, envelope);
+        }
       } else {
-        await zc.sendMessage(widget.sessionId, t);
+        await zc.sendMessage(widget.sessionId, t, attachments: files);
       }
       _scrollBottom();
     } catch (e) {
       widget.onToast('发送失败：$e');
+      _input.text = t;
+      if (mounted) setState(() => _pendingFiles.addAll(files));
     }
+  }
+
+  /// 复测 #15 项 2：`+` → 选文件（不立即上传——发送时三段式上传，可撤销）。
+  Future<void> _pickAttachment() async {
+    final file = await openFile();
+    if (file == null) return;
+    if (_pendingFiles.length >= 9) {
+      widget.onToast('单条消息最多 9 个附件');
+      return;
+    }
+    try {
+      final bytes = await file.readAsBytes();
+      setState(() => _pendingFiles.add(PendingAttachment(
+          path: file.path, name: file.name, bytes: bytes)));
+    } catch (e) {
+      widget.onToast('读取文件失败：$e');
+    }
+  }
+
+  /// 复测 #15 项 2：`@` → 引用一条已有消息作上下文（与长按菜单同源）。
+  Future<void> _pickQuote() async {
+    final state = zc.v4StateOf(widget.sessionId);
+    final rows = state == null
+        ? const <V4Row>[]
+        : state.rows.toList()..sort((a, b) => b.rowId.compareTo(a.rowId));
+    final picked = await showModalBottomSheet<({String text, String? senderName, DateTime? sentAt})>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: Container(
+          constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(ctx).height * 0.62),
+          margin: const EdgeInsets.all(12),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            color: const Color(0xF60D0E10),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 0.8),
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 6, 16, 8),
+                child: Text('添加上下文——引用一条消息',
+                    style: TextStyle(color: Tech.ink, fontSize: 13.5, fontWeight: FontWeight.w600)),
+              ),
+              for (final r in rows)
+                if (r.kind == V4RowKind.userInput || r.kind == V4RowKind.assistantText)
+                  ListTile(
+                    dense: true,
+                    leading: Icon(
+                        r.kind == V4RowKind.userInput
+                            ? Icons.person_outline_rounded
+                            : Icons.smart_toy_outlined,
+                        size: 16, color: Tech.inkDim),
+                    title: Text(
+                        (r.inputText?.isNotEmpty == true ? r.inputText! : r.text)
+                            .replaceAll(RegExp(r'\s+'), ' '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Tech.inkDim, fontSize: 12.5)),
+                    onTap: () {
+                      final text =
+                          r.inputText?.isNotEmpty == true ? r.inputText! : r.text;
+                      Navigator.pop(ctx, (
+                        text: text.length > 8000 ? text.substring(0, 8000) : text,
+                        senderName: null,
+                        sentAt: null,
+                      ));
+                    },
+                  ),
+              if (rows.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text('会话还没有可引用的消息',
+                      style: TextStyle(color: Tech.inkFaint, fontSize: 12)),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked != null && mounted) {
+      setState(() => _quote = picked);
+    }
+  }
+
+  /// 复测 #15 项 2：`/` → 命令面板（workspace-config.slashCommands 订阅
+  /// 投影；订阅不可用时退回常用命令静态表，明示来源）。
+  Future<void> _pickCommand() async {
+    final live = zc.slashCommands;
+    final items = live.isNotEmpty
+        ? [for (final c in live) (name: c['name']!, desc: c['description'] ?? '')]
+        : _fallbackCommands;
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: Container(
+          constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(ctx).height * 0.62),
+          margin: const EdgeInsets.all(12),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            color: const Color(0xF60D0E10),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 0.8),
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+                child: Text(
+                    live.isEmpty ? '命令（桌面目录未同步——常用表）' : '命令与能力（桌面目录）',
+                    style: const TextStyle(
+                        color: Tech.ink, fontSize: 13.5, fontWeight: FontWeight.w600)),
+              ),
+              for (final c in items)
+                ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.terminal_rounded, size: 16, color: Tech.inkDim),
+                  title: Text('/${c.name}',
+                      style: const TextStyle(color: Tech.ink, fontSize: 12.5)),
+                  subtitle: c.desc.isEmpty
+                      ? null
+                      : Text(c.desc,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+                  onTap: () => Navigator.pop(ctx, c.name),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked != null && mounted) {
+      _input
+        ..text = '/$picked '
+        ..selection = TextSelection.collapsed(offset: picked.length + 2);
+      FocusScope.of(context).requestFocus();
+    }
+  }
+
+  /// 复测 #15 项 2：语音输入（共享 SkVoice；结果填输入框不自动发送）。
+  Future<void> _voice() async {
+    await SkVoice.toggle(_input, onError: widget.onToast);
+    if (mounted) setState(() {});
   }
 
   void _quoteMessage(V4Row r) {
@@ -1108,40 +1568,10 @@ class _V4ChatViewState extends State<_V4ChatView> {
           ),
         ),
         if (queue.isNotEmpty) _QueueStripZ(queue: queue, zc: zc, sessionId: widget.sessionId),
-        // 引用上下文条（复测 #0：添加上下文）
-        if (_quote != null)
-          Container(
-            margin: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: const Color(0xFF38BDF8).withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(9),
-              border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.4), width: 0.7),
-            ),
-            child: Row(
-              children: [
-                const Icon(Icons.format_quote_rounded, size: 13, color: Color(0xFF38BDF8)),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(_quote!.text.replaceAll('\n', ' '),
-                      maxLines: 1, overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Tech.inkDim, fontSize: 11)),
-                ),
-                InkWell(
-                  onTap: () => setState(() => _quote = null),
-                  child: const Icon(Icons.close_rounded, size: 14, color: Tech.inkDim),
-                ),
-              ],
-            ),
-          ),
         _InputBarZ(
           controller: _input,
           onSend: _send,
-          // 复测 #14 项 2：「聊天框右边没用的按钮」排查结论 = 「加入队列」钮。
-          // 排队只在对局运行中有语义（等当前回合结束再发）；空闲会话排队
-          // = 桌面端永远不 drain，消息石沉大海——正是「按了没反应」的来源。
-          // 现改为**仅运行中**出现（此时发送钮让位给打断，排队是唯一入口，
-          // 且 _QueueStripZ 可见可撤回）；空闲时收起，输入后直接发送。
+          // 复测 #14 项 2：排队仅运行中出现（空闲排队 = 桌面端永不 drain）。
           onQueue: _running
               ? () async {
                   final t = _input.text.trim();
@@ -1165,6 +1595,18 @@ class _V4ChatViewState extends State<_V4ChatView> {
             }
           },
           running: _running,
+          // 复测 #15 项 1b/2：附件 / @ 上下文 / / 命令 / 语音
+          attachments: _pendingFiles,
+          onRemoveAttachment: (i) => setState(() => _pendingFiles.removeAt(i)),
+          onPickAttachment: _pickAttachment,
+          quoteText: _quote?.text,
+          onRemoveQuote: () => setState(() => _quote = null),
+          onPickQuote: _pickQuote,
+          onPickCommand: _pickCommand,
+          onVoice: _voice,
+          listening: SkVoice.isListening,
+          metaChips: _metaChipsRow(cfg),
+          quickChips: _quickChipsRow(),
         ),
       ],
     );
@@ -1172,6 +1614,179 @@ class _V4ChatViewState extends State<_V4ChatView> {
 
   /// 会话是否运行中（队列按钮可见性与此处同源）。
   bool get _running => zc.v4StateOf(widget.sessionId)?.control?['phase'] == 'running';
+
+  /// 复测 #15 项 2：模型 · 思考 · 权限模式 · 分支 chips 行（对照桌面
+  /// composer 上方：模型选择器「GLM-5.4 高」+ 权限模式「完全访问」）。
+  Widget _metaChipsRow(Map<String, dynamic>? cfg) {
+    final model = cfg?['model']?.toString() ?? '模型';
+    final thought = cfg?['thought']?.toString() ?? '';
+    final mode = cfg?['mode']?.toString() ?? 'build';
+    final fullAccess = mode == 'yolo';
+    Widget chip(Widget child, {VoidCallback? onTap, Color? border, Color? fill}) =>
+        BouncyPress(
+          scale: 0.94,
+          onTap: onTap,
+          child: Container(
+            height: 26,
+            padding: const EdgeInsets.symmetric(horizontal: 9),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(13),
+              color: fill ?? Colors.white.withValues(alpha: 0.05),
+              border: Border.all(
+                  color: border ?? Colors.white.withValues(alpha: 0.14), width: 0.7),
+            ),
+            child: child,
+          ),
+        );
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Row(
+        children: [
+          chip(Row(children: [
+            const Icon(Icons.memory_rounded, size: 12, color: Tech.inkDim),
+            const SizedBox(width: 4),
+            Text('$model${thought.isEmpty ? '' : ' · $thought'}',
+                style: const TextStyle(color: Tech.inkDim, fontSize: 11)),
+            const Icon(Icons.expand_more_rounded, size: 13, color: Tech.inkFaint),
+          ]), onTap: () => _showModelSheet(context, widget.sessionId, zc, cfg, widget.onToast)),
+          const SizedBox(width: 6),
+          // 权限/协作模式下拉（橙色 = 完全访问，对照桌面「完全访问」）
+          chip(Row(children: [
+            Icon(Icons.shield_outlined,
+                size: 12, color: fullAccess ? const Color(0xFFFF8A30) : Tech.inkDim),
+            const SizedBox(width: 4),
+            Text(fullAccess ? '完全访问' : (_modeLabels[mode] ?? mode),
+                style: TextStyle(
+                    color: fullAccess ? const Color(0xFFFF8A30) : Tech.inkDim,
+                    fontSize: 11)),
+            const Icon(Icons.expand_more_rounded, size: 13, color: Tech.inkFaint),
+          ]),
+              border: fullAccess ? const Color(0x66FF8A30) : null,
+              fill: fullAccess ? const Color(0x1AFF8A30) : null,
+              onTap: () => _pickMode(mode)),
+          const SizedBox(width: 6),
+          // 分支 / 工作区（git 通道；桌面同款分支下拉的移动位）
+          chip(Row(children: [
+            const Icon(Icons.account_tree_outlined, size: 12, color: Tech.inkDim),
+            const SizedBox(width: 4),
+            const Text('分支 / 工作区',
+                style: TextStyle(color: Tech.inkDim, fontSize: 11)),
+            const Icon(Icons.expand_more_rounded, size: 13, color: Tech.inkFaint),
+          ]), onTap: () => _showWorkspaceBranchSheet(context, zc, widget.onToast)),
+        ],
+      ),
+    );
+  }
+
+  /// 权限/协作模式选择（switchCollaborationMode；「完全访问」= yolo）。
+  Future<void> _pickMode(String current) async {
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SafeArea(
+        child: Container(
+          margin: const EdgeInsets.all(12),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            color: const Color(0xF60D0E10),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 0.8),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 6, 16, 8),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('权限模式',
+                      style: TextStyle(
+                          color: Tech.ink, fontSize: 13.5, fontWeight: FontWeight.w600)),
+                ),
+              ),
+              for (final m in _collabModes)
+                ListTile(
+                  dense: true,
+                  leading: Icon(
+                      m == 'yolo' ? Icons.gpp_bad_outlined : Icons.shield_outlined,
+                      size: 16,
+                      color: m == 'yolo' ? const Color(0xFFFF8A30) : Tech.inkDim),
+                  title: Text(
+                      m == 'yolo' ? '完全访问（yolo）' : (_modeLabels[m] ?? m),
+                      style: TextStyle(
+                          color: m == current
+                              ? const Color(0xFF38BDF8)
+                              : Colors.white70,
+                          fontSize: 12.5)),
+                  subtitle: Text(
+                      switch (m) {
+                        'build' => '按审批规则构建',
+                        'edit' => '允许编辑文件',
+                        'plan' => '只做规划不执行',
+                        'yolo' => '跳过审批——桌面端将不再询问',
+                        _ => '守护模式：逐步确认',
+                      },
+                      style: const TextStyle(color: Tech.inkFaint, fontSize: 10.5)),
+                  onTap: () => Navigator.pop(ctx, m),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked == null || picked == current) return;
+    try {
+      await zc.switchMode(widget.sessionId, picked);
+      widget.onToast('权限模式 → ${picked == 'yolo' ? '完全访问' : (_modeLabels[picked] ?? picked)}');
+    } catch (e) {
+      widget.onToast('切换失败：$e');
+    }
+  }
+
+  /// 复测 #15 项 2：底部快捷能力入口（周报总结 / 报错修复 / PPT 制作 /
+  /// 闲时任务——对照桌面 composer 下方快捷卡；前三项填入输入框，末项开面板）。
+  Widget _quickChipsRow() {
+    Widget entry(String label, IconData icon, VoidCallback onTap) => BouncyPress(
+          scale: 0.94,
+          onTap: onTap,
+          child: Container(
+            height: 27,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              color: Colors.white.withValues(alpha: 0.04),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.12), width: 0.7),
+            ),
+            child: Row(children: [
+              Icon(icon, size: 13, color: const Color(0xFF38BDF8)),
+              const SizedBox(width: 5),
+              Text(label, style: const TextStyle(color: Tech.inkDim, fontSize: 11)),
+            ]),
+          ),
+        );
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Row(
+        children: [
+          for (final (label, prompt, icon) in _quickCapabilities)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: entry(label, icon, () {
+                _input
+                  ..text = prompt
+                  ..selection = TextSelection.collapsed(offset: prompt.length);
+              }),
+            ),
+          entry('闲时任务', Icons.nightlight_round,
+              () => _showAutomationSheet(context, zc, widget.onToast)),
+        ],
+      ),
+    );
+  }
 
   List<Map<String, dynamic>> _queueEntries(ZcodeV4SessionState? state) {
     final q = state?.queue;
@@ -1820,6 +2435,12 @@ class _QueueStripZ extends StatelessWidget {
   }
 }
 
+/// 输入栏（复测 #15 项 2 对照桌面 composer 重做）：
+/// - 占位 = 官方同款「向 ZCode 提问，使用 @ 添加上下文，使用 / 选择命令或能力」
+/// - 左下 `+` = 附件入口（选文件 → chip → 发送时三段式上传）
+/// - `@`（空框时输入）= 引用消息作上下文；`/` = 命令面板
+/// - 右侧：语音（麦克风）→ 发送/打断/排队
+/// - 可选行：附件 chip / 引用 chip / 模型·思考·权限模式 chips / 底部快捷能力
 class _InputBarZ extends StatelessWidget {
   const _InputBarZ({
     required this.controller,
@@ -1828,13 +2449,23 @@ class _InputBarZ extends StatelessWidget {
     required this.onInterrupt,
     required this.running,
     this.busy = false,
+    this.onPickAttachment,
+    this.onPickQuote,
+    this.onPickCommand,
+    this.onVoice,
+    this.listening = false,
+    this.attachments = const [],
+    this.onRemoveAttachment,
+    this.quoteText,
+    this.onRemoveQuote,
+    this.metaChips,
+    this.quickChips,
   });
 
   final TextEditingController controller;
   final VoidCallback onSend;
 
-  /// null = 不显示排队按钮（空对话视图没有排队语义，复测 #12：
-  /// 旧版摆了个永远无响应的按钮，是「右边按钮没用」的直接来源之一）。
+  /// null = 不显示排队按钮（空对话视图没有排队语义，复测 #12）。
   final VoidCallback? onQueue;
   final VoidCallback onInterrupt;
   final bool running;
@@ -1842,105 +2473,450 @@ class _InputBarZ extends StatelessWidget {
   /// 发送在途（防重复提交）。
   final bool busy;
 
+  // 复测 #15：附件 / 上下文 / 命令 / 语音
+  final VoidCallback? onPickAttachment;
+  final VoidCallback? onPickQuote;
+  final VoidCallback? onPickCommand;
+  final VoidCallback? onVoice;
+  final bool listening;
+  final List<PendingAttachment> attachments;
+  final void Function(int index)? onRemoveAttachment;
+  final String? quoteText;
+  final VoidCallback? onRemoveQuote;
+
+  /// 模型 · 思考 · 权限模式 chips 行（视图层组装，null 不显示）。
+  final Widget? metaChips;
+
+  /// 底部快捷能力入口行（周报总结 / 报错修复 / PPT 制作 / 闲时任务）。
+  final Widget? quickChips;
+
   @override
   Widget build(BuildContext context) {
     return SafeArea(
       top: false,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Expanded(
-              child: Container(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.16), width: 0.8),
-                  color: Colors.white.withValues(alpha: 0.045),
-                ),
-                child: TextField(
-                  controller: controller,
-                  minLines: 1,
-                  maxLines: 5,
-                  style: const TextStyle(color: Color(0xFFF2F2F3), fontSize: 14),
-                  decoration: const InputDecoration(
-                    hintText: '对墨狐说…',
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    filled: false,
-                    contentPadding: EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            if (quickChips != null) quickChips!,
+            if (metaChips != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: metaChips!,
+              ),
+            if (attachments.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: SizedBox(
+                  height: 30,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: attachments.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 6),
+                    itemBuilder: (context, i) {
+                      final a = attachments[i];
+                      return Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 9),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(9),
+                          color: Colors.white.withValues(alpha: 0.06),
+                          border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.18), width: 0.7),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.insert_drive_file_outlined,
+                                size: 13, color: Tech.inkDim),
+                            const SizedBox(width: 5),
+                            Text(
+                              (a.name ?? a.path)
+                                  .split(RegExp(r'[\\/]'))
+                                  .last,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Tech.inkDim, fontSize: 11),
+                            ),
+                            const SizedBox(width: 4),
+                            InkWell(
+                              onTap: () => onRemoveAttachment?.call(i),
+                              child: const Icon(Icons.close_rounded,
+                                  size: 13, color: Tech.inkDim),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
                   ),
                 ),
               ),
-            ),
-            if (onQueue != null) ...[
-              const SizedBox(width: 8),
-              // 排队（不占用当前运行）
-              Tooltip(
-                message: '加入队列',
-                child: BouncyPress(
-                  scale: 0.9,
-                  onTap: onQueue,
-                  child: Container(
-                    width: 40,
-                    height: 44,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(13),
-                      color: Colors.white.withValues(alpha: 0.05),
-                      border: Border.all(color: Colors.white.withValues(alpha: 0.13), width: 0.7),
+            if (quoteText != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF38BDF8).withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(
+                        color: const Color(0xFF38BDF8).withValues(alpha: 0.4), width: 0.7),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.format_quote_rounded, size: 13, color: Color(0xFF38BDF8)),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(quoteText!.replaceAll('\n', ' '),
+                            maxLines: 1, overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Tech.inkDim, fontSize: 11)),
+                      ),
+                      InkWell(
+                        onTap: onRemoveQuote,
+                        child: const Icon(Icons.close_rounded, size: 14, color: Tech.inkDim),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            const SizedBox(height: 4),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                // 左下 `+`（对照桌面：附件/更多入口）
+                if (onPickAttachment != null)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8, bottom: 1),
+                    child: Tooltip(
+                      message: '添加附件',
+                      child: BouncyPress(
+                        scale: 0.9,
+                        onTap: onPickAttachment,
+                        child: Container(
+                          width: 38,
+                          height: 44,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(13),
+                            color: Colors.white.withValues(alpha: 0.05),
+                            border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.13), width: 0.7),
+                          ),
+                          child: const Icon(Icons.add_rounded, size: 20, color: Tech.inkDim),
+                        ),
+                      ),
                     ),
-                    child: const Icon(Icons.playlist_add_rounded, size: 18, color: Tech.inkDim),
+                  ),
+                Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(color: Colors.white.withValues(alpha: 0.16), width: 0.8),
+                      color: Colors.white.withValues(alpha: 0.045),
+                    ),
+                    child: TextField(
+                      controller: controller,
+                      minLines: 1,
+                      maxLines: 5,
+                      style: const TextStyle(color: Color(0xFFF2F2F3), fontSize: 14),
+                      onChanged: (v) {
+                        // 空框输入 @ / → 上下文引用 / 命令面板（对齐桌面触发语义）
+                        if (v == '@' && onPickQuote != null) {
+                          controller.clear();
+                          onPickQuote!();
+                        } else if (v == '/' && onPickCommand != null) {
+                          controller.clear();
+                          onPickCommand!();
+                        }
+                      },
+                      decoration: const InputDecoration(
+                        hintText: '向 ZCode 提问，使用 @ 添加上下文，使用 / 选择命令或能力',
+                        hintStyle: TextStyle(color: Tech.inkFaint, fontSize: 12),
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        filled: false,
+                        contentPadding:
+                            EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ],
-            const SizedBox(width: 8),
-            running
-                ? Tooltip(
-                    message: '打断',
+                if (onQueue != null) ...[
+                  const SizedBox(width: 8),
+                  // 排队（不占用当前运行）
+                  Tooltip(
+                    message: '加入队列',
                     child: BouncyPress(
                       scale: 0.9,
-                      onTap: onInterrupt,
+                      onTap: onQueue,
                       child: Container(
-                        width: 44,
+                        width: 40,
                         height: 44,
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          border: Border.all(color: Tech.bad.withValues(alpha: 0.7), width: 1),
-                          color: Tech.bad.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(13),
+                          color: Colors.white.withValues(alpha: 0.05),
+                          border: Border.all(color: Colors.white.withValues(alpha: 0.13), width: 0.7),
                         ),
-                        child: const Icon(Icons.stop_rounded, color: Tech.bad, size: 22),
+                        child: const Icon(Icons.playlist_add_rounded, size: 18, color: Tech.inkDim),
                       ),
                     ),
-                  )
-                : BouncyPress(
-                    scale: 0.9,
-                    onTap: busy ? null : onSend,
-                    child: Container(
-                      width: 44,
-                      height: 44,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: busy
-                              ? const Color(0xFFF2F2F3).withValues(alpha: 0.4)
-                              : const Color(0xFFF2F2F3)),
-                      child: busy
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(
-                                  strokeWidth: 2, color: Color(0xFF0A0A0B)))
-                          : const Icon(Icons.arrow_upward_rounded,
-                              color: Color(0xFF0A0A0B), size: 22),
+                  ),
+                ],
+                if (onVoice != null) ...[
+                  const SizedBox(width: 8),
+                  Tooltip(
+                    message: listening ? '停止语音' : '语音输入',
+                    child: BouncyPress(
+                      scale: 0.9,
+                      onTap: onVoice,
+                      child: Container(
+                        width: 40,
+                        height: 44,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(13),
+                          color: listening
+                              ? const Color(0xFF38BDF8).withValues(alpha: 0.16)
+                              : Colors.white.withValues(alpha: 0.05),
+                          border: Border.all(
+                              color: listening
+                                  ? const Color(0xFF38BDF8).withValues(alpha: 0.6)
+                                  : Colors.white.withValues(alpha: 0.13),
+                              width: 0.7),
+                        ),
+                        child: Icon(
+                            listening ? Icons.mic_rounded : Icons.mic_none_rounded,
+                            size: 18,
+                            color: listening ? const Color(0xFF38BDF8) : Tech.inkDim),
+                      ),
                     ),
                   ),
+                ],
+                const SizedBox(width: 8),
+                running
+                    ? Tooltip(
+                        message: '打断',
+                        child: BouncyPress(
+                          scale: 0.9,
+                          onTap: onInterrupt,
+                          child: Container(
+                            width: 44,
+                            height: 44,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              border: Border.all(color: Tech.bad.withValues(alpha: 0.7), width: 1),
+                              color: Tech.bad.withValues(alpha: 0.14),
+                            ),
+                            child: const Icon(Icons.stop_rounded, color: Tech.bad, size: 22),
+                          ),
+                        ),
+                      )
+                    : BouncyPress(
+                        scale: 0.9,
+                        onTap: busy ? null : onSend,
+                        child: Container(
+                          width: 44,
+                          height: 44,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: busy
+                                  ? const Color(0xFFF2F2F3).withValues(alpha: 0.4)
+                                  : const Color(0xFFF2F2F3)),
+                          child: busy
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2, color: Color(0xFF0A0A0B)))
+                              : const Icon(Icons.arrow_upward_rounded,
+                                  color: Color(0xFF0A0A0B), size: 22),
+                        ),
+                      ),
+              ],
+            ),
           ],
         ),
       ),
+    );
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 工作区 / 分支 sheet（复测 #15 项 1a/2：桌面左上角工作区选择器 + 「main」
+// 分支下拉的移动位）
+// ═══════════════════════════════════════════════════════════════════════════
+
+Future<void> _showWorkspaceBranchSheet(
+  BuildContext context,
+  ZcodeAdapter zc,
+  void Function(String) onToast,
+) {
+  return showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (ctx) => SafeArea(
+      child: Container(
+        constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(ctx).height * 0.72),
+        margin: const EdgeInsets.all(12),
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(18),
+          color: const Color(0xF60D0E10),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 0.8),
+        ),
+        child: _WorkspaceBranchSheet(zc: zc, onToast: onToast),
+      ),
+    ),
+  );
+}
+
+class _WorkspaceBranchSheet extends StatefulWidget {
+  const _WorkspaceBranchSheet({required this.zc, required this.onToast});
+
+  final ZcodeAdapter zc;
+  final void Function(String) onToast;
+
+  @override
+  State<_WorkspaceBranchSheet> createState() => _WorkspaceBranchSheetState();
+}
+
+class _WorkspaceBranchSheetState extends State<_WorkspaceBranchSheet> {
+  List<String> _branches = const [];
+  String? _branchError;
+  bool _switching = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadBranches();
+  }
+
+  Future<void> _loadBranches() async {
+    final (b, err) = await widget.zc.listBranches();
+    if (!mounted) return;
+    setState(() {
+      _branches = b;
+      _branchError = err;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final zc = widget.zc;
+    final activeKey = zc.activeWorkspace == null
+        ? null
+        : zcodeWorkspaceKey(zc.activeWorkspace!);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Padding(
+          padding: EdgeInsets.fromLTRB(16, 6, 16, 4),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Text('工作区与分支',
+                style: TextStyle(
+                    color: Tech.ink, fontSize: 13.5, fontWeight: FontWeight.w600)),
+          ),
+        ),
+        Flexible(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              // 工作区（全同步的入口：桌面会话按工作区隔离，切换 = 换桥重列）
+              for (final w in zc.workspaces)
+                ListTile(
+                  dense: true,
+                  leading: Icon(
+                      Icons.folder_outlined,
+                      size: 16,
+                      color: zcodeWorkspaceKey(w) == activeKey
+                          ? const Color(0xFF38BDF8)
+                          : Tech.inkDim),
+                  title: Text(
+                      (w['label']?.toString() ?? zcodeWorkspaceKey(w)),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          color: zcodeWorkspaceKey(w) == activeKey
+                              ? const Color(0xFF38BDF8)
+                              : Tech.inkDim,
+                          fontSize: 12.5)),
+                  subtitle: Text(zcodeWorkspaceKey(w),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Tech.inkFaint, fontSize: 10)),
+                  trailing: zcodeWorkspaceKey(w) == activeKey
+                      ? const Icon(Icons.check_rounded, size: 15, color: Color(0xFF38BDF8))
+                      : null,
+                  onTap: () async {
+                    Navigator.pop(context);
+                    try {
+                      await zc.switchWorkspace(w);
+                      widget.onToast('正在切换工作区：${w['label'] ?? ''}');
+                    } catch (e) {
+                      widget.onToast('切换失败：$e');
+                    }
+                  },
+                ),
+              const Divider(height: 16, color: Color(0x1AFFFFFF)),
+              // 分支（git 通道；桌面端同款分支下拉的只读/切换移动位）
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                child: Row(children: [
+                  const Text('本地分支',
+                      style: TextStyle(
+                          color: Tech.inkDim, fontSize: 12, fontWeight: FontWeight.w600)),
+                  const Spacer(),
+                  InkWell(
+                    onTap: _switching ? null : _loadBranches,
+                    child: const Icon(Icons.refresh_rounded, size: 14, color: Tech.inkFaint),
+                  ),
+                ]),
+              ),
+              if (_branchError != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Text('分支不可用：$_branchError',
+                      style: const TextStyle(color: Tech.warn, fontSize: 11)),
+                )
+              else
+                for (final b in _branches)
+                  ListTile(
+                    dense: true,
+                    leading: const Icon(Icons.call_split_rounded,
+                        size: 15, color: Tech.inkDim),
+                    title: Text(b,
+                        style: const TextStyle(color: Tech.inkDim, fontSize: 12.5)),
+                    onTap: _switching
+                        ? null
+                        : () async {
+                            setState(() => _switching = true);
+                            try {
+                              await widget.zc.switchBranch(b);
+                              widget.onToast('已切换分支：$b（桌面端生效）');
+                            } catch (e) {
+                              widget.onToast('切换分支失败：$e');
+                            }
+                            if (mounted) setState(() => _switching = false);
+                          },
+                  ),
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Text(
+                    '说明：手机端切换分支在桌面工作区生效；从手机新建 worktree '
+                    '需要桌面 managed-worktrees 服务（移动桥白名单未包含）——'
+                    '请在桌面端创建后在此切换。',
+                    style: TextStyle(color: Tech.inkFaint, fontSize: 10.5, height: 1.5)),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

@@ -12,6 +12,7 @@ import '../mascot_media.dart';
 import '../mascots.dart';
 import '../portal_button.dart';
 import '../toast.dart';
+import '../voice_input.dart';
 
 /// Antigravity 平台 Shell —— 「哈基米」Gemini 娘的星海工坊。
 ///
@@ -492,6 +493,17 @@ class _ConnectorCard extends StatelessWidget {
                     hintText: '连接器启动时生成的 token',
                   ),
                 ),
+                const SizedBox(height: 8),
+                // 复测 #15 项 6：可选 AES-256-GCM（连接器 --secret 对应）
+                TextField(
+                  controller: _connSecretOf(context),
+                  obscureText: true,
+                  style: const TextStyle(color: Tech.ink, fontSize: 12.5),
+                  decoration: const InputDecoration(
+                    prefixIcon: Icon(Icons.enhanced_encryption_outlined, size: 17),
+                    hintText: '加密 secret（可选——连接器 --secret 启用时必填）',
+                  ),
+                ),
                 const SizedBox(height: 10),
                 GlowButton(
                   label: '连接连接器',
@@ -501,7 +513,8 @@ class _ConnectorCard extends StatelessWidget {
                   onPressed: () {
                     final url = _connUrlOf(context).text;
                     final token = _connTokenOf(context).text;
-                    connector.connect(url, token);
+                    final secret = _connSecretOf(context).text;
+                    connector.connect(url, token, secret: secret);
                   },
                 ),
               ] else ...[
@@ -542,6 +555,10 @@ class _ConnectorCard extends StatelessWidget {
                             color: Tech.inkDim, fontSize: 12, height: 1.5)),
                   ),
                 const SizedBox(height: 6),
+                // 复测 #15 项 5/6：连接器会话的发言行（此前客户端有
+                // sendPrompt 但 UI 没有入口——AG 平台的「语音/发送」落点）。
+                _AgyPromptRow(connector: connector, onToast: onToast),
+                const SizedBox(height: 6),
                 GlowButton(
                   label: '断开',
                   icon: Icons.link_off_rounded,
@@ -561,11 +578,128 @@ class _ConnectorCard extends StatelessWidget {
   // StatelessWidget 里持有 controller —— 上下文级缓存（一页一份）
   static final Map<BuildContext, TextEditingController> _urlCaches = {};
   static final Map<BuildContext, TextEditingController> _tokenCaches = {};
+  static final Map<BuildContext, TextEditingController> _secretCaches = {};
 
   TextEditingController _connUrlOf(BuildContext context) =>
       _urlCaches.putIfAbsent(context, TextEditingController.new);
   TextEditingController _connTokenOf(BuildContext context) =>
       _tokenCaches.putIfAbsent(context, TextEditingController.new);
+  TextEditingController _connSecretOf(BuildContext context) =>
+      _secretCaches.putIfAbsent(context, TextEditingController.new);
+}
+
+/// 复测 #15 项 5/6：连接器会话的发言行（prompt + 语音 + 发送）。
+/// 目标会话 = connector.activeSessionId ?? 会话列表第一个；无会话时提示。
+class _AgyPromptRow extends StatefulWidget {
+  const _AgyPromptRow({required this.connector, required this.onToast});
+
+  final AgyConnectorClient connector;
+  final void Function(String) onToast;
+
+  @override
+  State<_AgyPromptRow> createState() => _AgyPromptRowState();
+}
+
+class _AgyPromptRowState extends State<_AgyPromptRow> {
+  final _input = TextEditingController();
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  Future<void> _voice() async {
+    await SkVoice.toggle(_input, onError: widget.onToast);
+    if (mounted) setState(() {});
+  }
+
+  void _send() {
+    final t = _input.text.trim();
+    if (t.isEmpty) return;
+    final sid = widget.connector.activeSessionId ??
+        (widget.connector.sessions.isEmpty ? null : widget.connector.sessions.first.id);
+    if (sid == null) {
+      widget.onToast('还没有会话——先连接器拉取列表并打开一个会话');
+      return;
+    }
+    widget.connector.sendPrompt(sid, t);
+    _input.clear();
+    widget.connector.activeSessionId = sid;
+    widget.onToast('已发送到连接器会话');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const skin = PlatformSkin.ag;
+    return Row(
+      children: [
+        Expanded(
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: skin.accent.withValues(alpha: 0.3), width: 0.8),
+              color: Colors.white.withValues(alpha: 0.04),
+            ),
+            child: TextField(
+              controller: _input,
+              minLines: 1,
+              maxLines: 4,
+              style: const TextStyle(color: Tech.ink, fontSize: 13),
+              onSubmitted: (_) => _send(),
+              decoration: const InputDecoration(
+                hintText: '向连接器会话提问…',
+                hintStyle: TextStyle(color: Tech.inkFaint, fontSize: 11.5),
+                border: InputBorder.none,
+                isDense: true,
+                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        BouncyPress(
+          scale: 0.88,
+          onTap: _voice,
+          child: Container(
+            width: 38,
+            height: 40,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              color: SkVoice.isListening
+                  ? skin.accent.withValues(alpha: 0.16)
+                  : Colors.white.withValues(alpha: 0.05),
+              border: Border.all(
+                  color: SkVoice.isListening
+                      ? skin.accent.withValues(alpha: 0.6)
+                      : Colors.white.withValues(alpha: 0.14),
+                  width: 0.7),
+            ),
+            child: Icon(
+                SkVoice.isListening ? Icons.mic_rounded : Icons.mic_none_rounded,
+                size: 17,
+                color: SkVoice.isListening ? skin.accent : Tech.inkDim),
+          ),
+        ),
+        const SizedBox(width: 8),
+        BouncyPress(
+          scale: 0.88,
+          onTap: _send,
+          child: Container(
+            width: 40,
+            height: 40,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: skin.accent.withValues(alpha: 0.85),
+            ),
+            child: const Icon(Icons.arrow_upward_rounded, color: Colors.white, size: 19),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 /// 复测 #14 项 4：Antigravity 使用说明卡（可展开）。
@@ -615,18 +749,21 @@ class _AgyGuideCard extends StatelessWidget {
             '① PC：安装 Antigravity CLI 并登录 —— '
             'curl -fsSL https://antigravity.google/cli/install.sh | bash，'
             '然后 agy login；\n'
-            '② PC：启动守岸人连接器（它 spawn「agy acp」，把 ACP 事件翻成'
-            ' WebSocket 帧，启动时生成 token）；\n'
-            '③ 手机：上方「连接器」卡填 ws://<tailscale-ip>:9471/agy + token →'
-            ' 连接 → 会话列表 / 流式回复 / 审批卡直接在 App 内操作。',
+            '② PC：启动守岸人连接器（仓库 tooling/agy_connector.js，零依赖'
+            ' Node 单文件）：\n'
+            '    node tooling/agy_connector.js --cwd D:\\你的项目\n'
+            '    控制台会打印 token；加 --secret <口令> 可开 AES-256-GCM 加密；\n'
+            '③ 手机（同一 Tailscale/LAN）：上方「连接器」卡填 '
+            'ws://<PC 的 Tailscale IP>:9471/agy + token（+ secret）→ 连接 → '
+            '会话列表 / 流式回复 / 审批卡 / 发言（含语音输入）直接在 App 内操作。',
             style: TextStyle(color: Tech.inkDim, fontSize: 11.5, height: 1.55),
           ),
           const SizedBox(height: 10),
           const Text(
             '边界：审批转发 / 会话状态 / 执行模式 / 加密传输这四项 App 都能'
-            '内化（agy-remote 有成熟先例）；但 agy 二进制、tmux/PTY、本地数据'
-            '只存在于 PC——**必须先在 PC 侧跑连接器或 agy-remote**'
-            '（详见 docs/phase0/16）。',
+            '内化（agy-remote 有成熟先例，连接器已全部实现）；但 agy 二进制'
+            '只存在于 PC——必须先在 PC 侧跑连接器或 agy-remote'
+            '（协议契约与启动说明详见 docs/phase0/16 与 tooling/ 脚本头注释）。',
             style: TextStyle(color: Tech.inkDim, fontSize: 11.5, height: 1.55),
           ),
         ],

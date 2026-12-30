@@ -63,4 +63,35 @@ void main() {
     expect((await a.listDevices()), isEmpty);
     await a.dispose();
   });
+
+  test('复测 #15 项 4：额度查询错误透传（桥未就绪 → 精确错误而非笼统 null）', () async {
+    final a = ZcodeAdapter();
+    await a.init(_MemVault(), ConsoleAdapterLog());
+    final (e, err) = await a.usageEntitlementE();
+    expect(e, isNull);
+    expect(err, isNotNull);
+    expect(err!, contains('通道未建立'));
+    await a.dispose();
+  });
+
+  test('复测 #15 项 1a：switchWorkspace 拒绝不可桥接的远程工作区（缺 identity/remoteSessionId）', () async {
+    final a = ZcodeAdapter();
+    await a.init(_MemVault(), ConsoleAdapterLog());
+    expect(() => a.switchWorkspace({'kind': 'remote', 'workspacePath': 'D:/x'}),
+        throwsA(isA<StateError>()));
+    // 本地工作区：无桥时 switch 只是换目标并安排重开桥（不抛错即为目标态）
+    await a.switchWorkspace({'kind': 'local', 'workspacePath': 'D:/local-proj'});
+    expect(a.activeWorkspace?['workspacePath'], 'D:/local-proj');
+    await a.dispose();
+  });
+
+  test('复测 #15 项 1b：uploadAttachment 拒绝缺字节的附件（ZCode 通道面只收字节）', () async {
+    final a = ZcodeAdapter();
+    await a.init(_MemVault(), ConsoleAdapterLog());
+    expect(
+        () => a.uploadAttachment(
+            'sess-1', const PendingAttachment(path: 'D:/x.bin', name: 'x.bin')),
+        throwsA(isA<StateError>()));
+    await a.dispose();
+  });
 }

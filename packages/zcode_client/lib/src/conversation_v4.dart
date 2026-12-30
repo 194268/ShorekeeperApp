@@ -61,6 +61,44 @@ class V4Const {
   /// 闲时任务生命周期通知（ds.offPeakLifecycle → 终端面 onDynamicOffPeakLifecycle；
   /// 4.2.1 移动桥上闲时列表的唯一来源，复测 #11）。
   static const eOffPeakLifecycle = 'onDynamicOffPeakLifecycle';
+
+  // ── 附件三段式（复测 #15 项 1b；§14：begin→chunk→commit→ref）──
+  // 终端面真身 = zcode-agent 大对象上的 attachmentBeginV4/attachmentChunkV4/
+  // attachmentCommitV4/attachmentAbortV4（bundle 4.2.1 实证：宿主方法从
+  // 入参取 uploadId/sessionId/fileName/mime/...，connectionId 由宿主注入）。
+  static const cAttachmentBegin = 'attachmentBeginV4';
+  static const cAttachmentChunk = 'attachmentChunkV4';
+  static const cAttachmentCommit = 'attachmentCommitV4';
+  static const cAttachmentAbort = 'attachmentAbortV4';
+
+  /// 工作区配置订阅（复测 #15 项 2：斜杠命令面板数据源）。
+  static const cSubscribeWorkspaceConfig = 'subscribeWorkspaceConfigV4';
+  static const cUnsubscribeWorkspaceConfig = 'unsubscribeWorkspaceConfigV4';
+  static const eWorkspaceConfigFrame = 'onDynamicWorkspaceConfigFrame';
+}
+
+/// 附件常量（§14：Ee/WI 与 index.js 上传器 bN 同值）。
+class V4Attachment {
+  V4Attachment._();
+
+  /// 单文件上限 20MB。
+  static const maxBytes = 20 * 1024 * 1024;
+
+  /// 原始 chunk 字节 384KB（base64 后 ≤512KB，服务端 attachmentChunkMaxBytes）。
+  static const chunkBytes = 384 * 1024;
+
+  /// 分片上限 64。
+  static const maxChunks = 64;
+
+  /// uploadId：`^[A-Za-z0-9][A-Za-z0-9._:-]*$`，1..128。
+  static bool isValidUploadId(String id) =>
+      id.length >= 1 &&
+      id.length <= 128 &&
+      RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:-]*$').hasMatch(id);
+
+  /// totalChunks 对 totalBytes 的校验（superRefine：totalBytes===0 ⇔ 0 片）。
+  static int chunksFor(int totalBytes) =>
+      totalBytes == 0 ? 0 : (totalBytes + chunkBytes - 1) ~/ chunkBytes;
 }
 
 // ---------------- JSON-RPC 信封 ----------------
@@ -268,18 +306,30 @@ class V4Commands {
   static Map<String, dynamic> createSessionPayload({
     required String workspaceId,
     String? text,
+    List<Map<String, dynamic>>? attachments,
   }) =>
       {
         'workspaceId': workspaceId,
         if (text != null)
-          'firstInput': {'text': text},
+          'firstInput': {
+            'text': text,
+            // firstInput.attachments（§9.3 zc.createSession：firstInput 内
+            // 可选 attachments，cc 形状同 sendText）——新对话带附件一步完成。
+            if (attachments != null && attachments.isNotEmpty)
+              'attachments': attachments,
+          },
       };
 
   static Map<String, dynamic> sendTextPayload(String text,
-      {String delivery = 'startNow'}) =>
+      {String delivery = 'startNow',
+      List<Map<String, dynamic>>? attachments}) =>
       {
         'text': text,
         'requestedDelivery': delivery, // startNow | queue | guide
+        // 附件引用（§14 cc：{ref,fileName,mime,bytes} strict；ref 来自
+        // attachmentCommit）——复测 #15 项 1b。
+        if (attachments != null && attachments.isNotEmpty)
+          'attachments': attachments,
       };
 
   static const stopPayload = <String, dynamic>{};
@@ -337,6 +387,74 @@ class V4Commands {
           List<({String text, String? senderName, DateTime? sentAt})>
               quotes) =>
       sendTextPayload(text)..['conversationQuotes'] = conversationQuotes(quotes);
+
+  /// 附件引用（§14 cc strict：{ref,fileName,mime,bytes}，多余字段会被
+  /// 桌面 zod strict 拒收）。
+  static Map<String, dynamic> attachmentRef({
+    required String ref,
+    required String fileName,
+    required String mime,
+    required int bytes,
+  }) =>
+      {'ref': ref, 'fileName': fileName, 'mime': mime, 'bytes': bytes};
+
+  /// attachmentBegin 入参（§14 Eat；scope+sessionId+uploadId+文件元数据；
+  /// checksum 形如 `sha256:<64hex>`，可选——桌面零字节文件也要 0 片约定）。
+  static Map<String, dynamic> attachmentBegin({
+    required Map<String, dynamic> scope,
+    required String sessionId,
+    required String uploadId,
+    required String fileName,
+    required String mime,
+    required int totalBytes,
+    String? checksum,
+  }) =>
+      {
+        ...scope,
+        'sessionId': sessionId,
+        'uploadId': uploadId,
+        'fileName': fileName,
+        'mime': mime,
+        'totalBytes': totalBytes,
+        'totalChunks': V4Attachment.chunksFor(totalBytes),
+        if (checksum != null && checksum.isNotEmpty) 'checksum': checksum,
+      };
+
+  static Map<String, dynamic> attachmentChunk({
+    required Map<String, dynamic> scope,
+    required String sessionId,
+    required String uploadId,
+    required int chunkIndex,
+    required String dataBase64,
+  }) =>
+      {
+        ...scope,
+        'sessionId': sessionId,
+        'uploadId': uploadId,
+        'chunkIndex': chunkIndex,
+        'dataBase64': dataBase64,
+      };
+
+  static Map<String, dynamic> attachmentFinish({
+    required Map<String, dynamic> scope,
+    required String sessionId,
+    required String uploadId,
+  }) =>
+      {...scope, 'sessionId': sessionId, 'uploadId': uploadId};
+
+  /// workspace-config 订阅（§5.4 mJ：config{configOptions,slashCommands}——
+  /// 斜杠命令面板数据源，复测 #15 项 2）。
+  static Map<String, dynamic> buildWorkspaceConfigSubscribe({
+    required Map<String, dynamic> workspace,
+    String connectionId = 'shorekeeper',
+    String clientMode = 'web-remote-replayable',
+  }) =>
+      {
+        'topic': 'workspace-config/${workspace['workspaceIdentity'] ?? workspace['workspacePath'] ?? workspace['workspaceKey']}',
+        'connectionId': connectionId,
+        'clientMode': clientMode,
+        'workspace': workspace,
+      };
 }
 
 /// 命令 ack（§9.1 UM）：stale 非错误——带 revisionAtDecision 供 CAS 重试。

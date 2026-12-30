@@ -1,6 +1,8 @@
 /// 统一域模型 —— 平台协议对象到 UI 的投影。
 library;
 
+import 'dart:typed_data';
+
 import 'events.dart' show SessionStatus;
 
 enum AgentPlatform { dsh, zcode, antigravity }
@@ -24,6 +26,7 @@ class AgentSessionSummary {
     this.subtitle,
     this.running = false,
     this.waitingApproval = false,
+    this.archived = false,
   });
 
   final AgentPlatform platform;
@@ -34,6 +37,10 @@ class AgentSessionSummary {
   final DateTime lastActiveAt;
   final bool running;
   final bool waitingApproval;
+
+  /// 已归档（复测 #15 项 1a：ZCode「会话全同步」要求归档会话也能从侧边栏
+  /// 找回；列表 UI 默认隐藏、开关打开后显示。DSH 等平台沿用引擎侧行为）。
+  final bool archived;
 }
 
 /// 单条对话消息（回放/历史页渲染单元）。
@@ -115,8 +122,17 @@ class PairedDevice {
 
 /// 发送前挂起的附件。
 class PendingAttachment {
-  const PendingAttachment({required this.path, this.name, this.mime});
+  const PendingAttachment({
+    required this.path,
+    this.name,
+    this.mime,
+    this.bytes,
+  });
   final String path;
   final String? name;
   final String? mime;
+
+  /// 原始字节（可选）。DSH 走路径上传（引擎 binary 路由按 path 读）；
+  /// ZCode 的 v4/attachment 三段式只收字节——UI 侧把文件读进内存后传入。
+  final Uint8List? bytes;
 }

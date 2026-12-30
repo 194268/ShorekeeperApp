@@ -30,6 +30,12 @@ dependencies:
   share_plus: 13.3.1
   file_selector: 1.1.0
 
+  # ZCode 附件三段式的 sha256 校验（复测 #15：begin checksum `sha256:<hex>`）
+  crypto: ^3.0.6
+
+  # AG 连接器可选加密通道的 AES-256-GCM（复测 #15 项 6：连接器 --secret）
+  cryptography: ^2.7.0
+
 
 dev_dependencies:
   flutter_test:

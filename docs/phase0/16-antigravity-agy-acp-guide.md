@@ -87,13 +87,30 @@ PC 侧跑一个薄连接器 spawn `agy acp`，把 ACP 事件翻成 JSON 帧经 W
 
 ## 6. 用户使用步骤（推荐顺序）
 
-**路线 A：守岸人 App 内操作（本 App 原生）**
+**路线 A：守岸人 App 内操作（本 App 原生；复测 #15 项 6 起 PC 侧连接器已随仓库提供）**
 
 1. PC：安装 Antigravity CLI 并 `agy login`；
-2. PC：跑守岸人连接器（协议 doc 14 §6：spawn `agy acp` → ws://:9471/agy，
-   启动时生成 token）；
-3. 手机：AG Shell → 连接器卡 → 填 `ws://<tailscale-ip>:9471/agy` + token →
-   连接 → 会话列表/流式/审批卡在 App 内操作。
+2. PC：启动守岸人连接器——仓库内 **`tooling/agy_connector.js`**
+   （零依赖 Node ≥16 单文件；spawn `agy acp`，把 ACP 事件翻成 WebSocket 帧）：
+
+   ```bash
+   node tooling/agy_connector.js --cwd D:\你的项目
+   # 控制台打印 ws://…:9471/agy 入口与 token；
+   # 可选：--port / --host / --agy <agy路径> / --token <自定义token>
+   # 可选：--secret <口令> → AES-256-GCM 加密（App 侧填同一 secret）
+   ```
+
+3. 手机（同一 Tailscale/LAN）：AG Shell → 连接器卡 → 填
+   `ws://<PC 的 Tailscale IP>:9471/agy` + token（+ secret）→ 连接 →
+   会话列表 / 流式回复 / 审批卡 / 发言（含语音输入）在 App 内操作。
+
+   连接器实现细节与线协议逐帧说明见 `tooling/agy_connector.js` 头注释；
+   契约原文 = doc 14 §6。已实现能力：会话列表（session/list，失败退回
+   `~/.gemini/antigravity-cli` 目录扫描）、open = session/load 重放、
+   流式 turn 帧（text/thinking/step）、审批转发（绝不代答）、
+   `set_mode` 执行模式切换、interrupt、usage 上报、AES-GCM 可选加密。
+   未验证点：`agy acp` Windows 下的可用性（官方未记载，连接器会给出
+   精确 spawn 错误）——ACP 会话面的活体验证需在 PC 上跑起连接器后进行。
 
 **路线 B：agy-remote PWA（社区成熟方案，终端镜像形态）**
 
