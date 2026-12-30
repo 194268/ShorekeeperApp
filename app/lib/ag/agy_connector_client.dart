@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
-/// Antigravity 连接器客户端（复测 #11）。
+/// Antigravity 连接器客户端（复测 #11 引入；复测 #16 重写为完整会话层）。
 ///
 /// 协议与边界见 docs/phase0/14-antigravity-remote-research.md §6：
 /// - PC 侧必须有一个薄连接器（封装 `agy acp` ACP/stdio）——这是唯一硬边界，
@@ -15,8 +15,16 @@ import 'package:flutter/foundation.dart';
 /// - App ↔ 连接器 = Tailscale/LAN 上的 WebSocket + 首帧 token 鉴权；
 /// - 会话持久化由 Antigravity 原生提供（session/load 重放），无需 tmux。
 ///
-/// 本客户端是纯 UI 态机器：connect → auth_ok → sessions/turn/approval。
-/// PC 侧连接器实现：[tooling/agy_connector.js]（复测 #15 项 6）。
+/// 复测 #16：
+/// - **token 生命周期**：PC 端连接器每次启动都重新生成 token（除非 --token），
+///   PC 重启后旧 token 必失效。鉴权被拒 → [ConnectorState.needsAuth] 并
+///   **清除已存 token**，UI 提示重新输入——不再静默失败。
+/// - **配置持久化**：URL（shared_preferences）+ token/secret（加密 vault，
+///   命名空间 `agy.connector`）。token 被拒即擦除；secret 保留（不随 PC 重启变）。
+/// - **会话转录模型**：turn 帧按 (sessionId → `List<AgyTurn>`) 累积（user/text/
+///   thinking/step/system），`turn_end`/`history_end` 收束流式标记——
+///   「点开历史会话看到内容」= session/load 重放的 user/text 块进转录。
+/// - **新会话**：`new` 帧 → `session_new` 回帧。
 class AgyConnectorClient extends ChangeNotifier {
   AgyConnectorClient();
 
@@ -32,13 +40,39 @@ class AgyConnectorClient extends ChangeNotifier {
   static final AesGcm _aes = AesGcm.with256bits();
   SecretKey? _encKey;
 
+  // —— 持久化（复测 #16）：URL = prefs 明文；token/secret = 注入的加密存储
+  //    （App 侧接 CredentialVault，命名空间由 Shell 决定）——
+  static const _prefsUrlKey = 'agy.connector.url';
+
+  /// 持久化读出的配置（UI 预填）。token 失效被拒后自动清空。
+  String savedUrl = '';
+  String savedToken = '';
+  String savedSecret = '';
+
+  /// 注入的加密存储（AG Shell initState 时接线；空则跳过持久化——测试环境）。
+  Future<String?> Function(String key)? secretReader;
+  Future<void> Function(String key, String value)? secretWriter;
+  Future<void> Function(String key)? secretDeleter;
+
   /// 会话列表（连接器 list 投影）。
   List<AgySession> sessions = const [];
 
-  /// 进行中的回复流（sessionId → 已累计文本）。
-  final Map<String, StringBuffer> _live = {};
-  Map<String, String> get liveTexts =>
-      {for (final e in _live.entries) e.key: e.value.toString()};
+  /// 当前打开的会话（prompt 输入行的目标；侧栏高亮同源）。
+  String? activeSessionId;
+
+  /// 转录：sessionId → 累积 turn 序列（含历史重放与实时流）。
+  final Map<String, List<AgyTurn>> _transcripts = {};
+  List<AgyTurn> transcriptOf(String sessionId) =>
+      _transcripts[sessionId] ?? const [];
+
+  /// 正在加载历史（open 已发、history_end 未到）。
+  final Set<String> _loadingHistory = {};
+  bool isHistoryLoading(String sessionId) =>
+      _loadingHistory.contains(sessionId);
+
+  /// 该会话是否正在流式回复（有 streaming turn）。
+  bool isStreaming(String sessionId) =>
+      transcriptOf(sessionId).any((t) => t.streaming);
 
   /// 待审批。
   final List<AgyApproval> approvals = [];
@@ -48,9 +82,62 @@ class AgyConnectorClient extends ChangeNotifier {
 
   bool get connected => state == ConnectorState.ready;
 
+  // ---------- 持久化 ----------
+
+  /// 启动时读回已保存配置（URL/token/secret）；UI 侧预填并可自动重连。
+  Future<void> loadSaved() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      savedUrl = prefs.getString(_prefsUrlKey) ?? '';
+    } catch (_) {
+      savedUrl = '';
+    }
+    final r = secretReader, w = secretWriter;
+    if (r != null) {
+      try {
+        savedToken = await r('token') ?? '';
+        savedSecret = await r('secret') ?? '';
+      } catch (_) {}
+    }
+    if (w == null && savedUrl.isEmpty) return;
+    notifyListeners();
+  }
+
+  Future<void> _persistConfig(String url, String token, String secret) async {
+    savedUrl = url.trim();
+    savedToken = token.trim();
+    if (secret.trim().isNotEmpty) savedSecret = secret.trim();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefsUrlKey, savedUrl);
+    } catch (_) {}
+    final w = secretWriter;
+    if (w != null) {
+      try {
+        await w('token', savedToken);
+        if (savedSecret.isNotEmpty) await w('secret', savedSecret);
+      } catch (_) {}
+    }
+    notifyListeners();
+  }
+
+  /// PC 端重启后旧 token 失效——擦除存储的 token，回到「重新输入」态。
+  Future<void> _wipeToken() async {
+    savedToken = '';
+    final d = secretDeleter;
+    if (d != null) {
+      try {
+        await d('token');
+      } catch (_) {}
+    }
+  }
+
+  // ---------- 连接 ----------
+
   /// 连接（8s 硬超时；网络探针纪律）。
   ///
   /// [secret] = 连接器 `--secret` 启用的 AES-256-GCM 口令（可选）。
+  /// 连接成功即持久化 URL/token/secret（token 被拒时自动擦除）。
   Future<void> connect(String url, String token, {String? secret}) async {
     await disconnect();
     _error = null;
@@ -87,7 +174,7 @@ class AgyConnectorClient extends ChangeNotifier {
       _sub = ws.listen((data) => _onFrame(data.toString()), onDone: () {
         if (state == ConnectorState.ready) {
           state = ConnectorState.idle;
-          _error = '连接已断开';
+          _error = '连接已断开（PC 端连接器可能已退出或重启）';
           notifyListeners();
         }
       }, onError: (Object e) {
@@ -107,7 +194,10 @@ class AgyConnectorClient extends ChangeNotifier {
       state = ConnectorState.idle;
       _error = '连接失败：$e（需 PC 侧连接器 + 可达网络）';
       notifyListeners();
+      return;
     }
+    // 走到鉴权阶段即持久化（auth_ok 前落盘；被拒会在 _onFrame 擦除 token）
+    await _persistConfig(url, token, secret ?? savedSecret);
   }
 
   Future<void> disconnect() async {
@@ -171,17 +261,22 @@ class AgyConnectorClient extends ChangeNotifier {
     }
   }
 
+  // ---------- 出站 ----------
+
   /// 刷新会话列表。
   void refreshSessions() => _send({'type': 'list'});
 
-  /// 打开会话（session/load 重放）。
-  /// 当前打开的会话（prompt 输入行的目标；复测 #15 项 5/6）。
-  String? activeSessionId;
-
+  /// 打开会话（session/load 历史重放 → turn 帧 + history_end）。
   void openSession(String sessionId) {
     activeSessionId = sessionId;
+    _transcripts.putIfAbsent(sessionId, () => []);
+    _loadingHistory.add(sessionId);
     _send({'type': 'open', 'sessionId': sessionId});
+    notifyListeners();
   }
+
+  /// 新会话（复测 #16）：`new` 帧 → `session_new` 回帧。
+  void newSession() => _send({'type': 'new'});
 
   /// 发言。
   void sendPrompt(String sessionId, String text) =>
@@ -194,6 +289,33 @@ class AgyConnectorClient extends ChangeNotifier {
   /// 审批应答。
   void answerApproval(String id, String optionId) =>
       _send({'type': 'approval_answer', 'id': id, 'optionId': optionId});
+
+  // ---------- 入站 ----------
+
+  /// turn 帧并入转录：同类且仍在流式 → 追加；否则新开一条。
+  void _appendTurn(String sid, String kind, String text) {
+    if (text.isEmpty && kind != 'step') return;
+    final list = _transcripts.putIfAbsent(sid, () => []);
+    if (list.isNotEmpty) {
+      final last = list.last;
+      if (last.kind == kind &&
+          last.streaming &&
+          kind != 'step' &&
+          kind != 'system') {
+        last.text += text;
+        return;
+      }
+    }
+    list.add(AgyTurn(kind: kind, text: text, streaming: kind != 'step'));
+  }
+
+  void _endTurns(String sid) {
+    final list = _transcripts[sid];
+    if (list == null) return;
+    for (final t in list) {
+      t.streaming = false;
+    }
+  }
 
   void _onFrame(String data) async {
     Map<String, dynamic> j;
@@ -211,20 +333,39 @@ class AgyConnectorClient extends ChangeNotifier {
         state = ConnectorState.ready;
         refreshSessions();
       case 'auth_denied':
-        state = ConnectorState.idle;
-        _error = 'token 被拒绝';
+        // 复测 #16：PC 重启后旧 token 失效 → 显式「重新输入」态 + 擦除存储
+        state = ConnectorState.needsAuth;
+        _error = 'token 已失效（PC 端连接器重启后旧 token 不再有效）——'
+            '请在 PC 控制台取新 token 重新输入';
+        await _wipeToken();
       case 'sessions':
         sessions = [
           if (frame['items'] is List)
             for (final s in frame['items'] as List)
               if (s is Map) AgySession.fromMap(Map<String, dynamic>.from(s)),
         ];
+      case 'session_new':
+        final sid = frame['sessionId']?.toString() ?? '';
+        if (sid.isNotEmpty) {
+          _transcripts[sid] = [];
+          activeSessionId = sid;
+          refreshSessions();
+        }
       case 'turn':
         final sid = frame['sessionId']?.toString() ?? '';
-        final buf = _live.putIfAbsent(sid, StringBuffer.new);
-        buf.write(frame['text']?.toString() ?? '');
+        _appendTurn(
+            sid, frame['kind']?.toString() ?? 'text', frame['text']?.toString() ?? '');
       case 'turn_end':
-        _live.remove(frame['sessionId']?.toString());
+        final sid = frame['sessionId']?.toString() ?? '';
+        _endTurns(sid);
+      case 'history_end':
+        final sid = frame['sessionId']?.toString() ?? '';
+        _endTurns(sid);
+        _loadingHistory.remove(sid);
+      case 'error':
+        final code = frame['code']?.toString() ?? '';
+        final msg = frame['message']?.toString() ?? '';
+        _error = '连接器错误（$code）：$msg';
       case 'approval':
         approvals.add(AgyApproval(
           id: frame['id']?.toString() ?? '',
@@ -258,7 +399,16 @@ class AgyConnectorClient extends ChangeNotifier {
   }
 }
 
-enum ConnectorState { idle, connecting, ready }
+enum ConnectorState { idle, connecting, ready, needsAuth }
+
+/// 转录单条：kind = user | text | thinking | step | system。
+class AgyTurn {
+  AgyTurn({required this.kind, required this.text, this.streaming = false});
+
+  final String kind;
+  String text;
+  bool streaming;
+}
 
 class AgySession {
   AgySession.fromMap(Map<String, dynamic> m)

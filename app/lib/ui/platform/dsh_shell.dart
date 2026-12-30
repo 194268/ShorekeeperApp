@@ -6,7 +6,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:speech_to_text/speech_to_text.dart' as stt;
+import '../voice_input.dart';
 
 import '../../adapters/dsh_adapter.dart';
 import '../../dsh/dsh_store.dart';
@@ -333,7 +333,6 @@ class _ChatViewState extends State<_ChatView> {
   bool _atBottom = true;
   bool _steer = false; // 插话模式：下一条消息插到当前步骤
   final List<Map<String, dynamic>> _pendingFiles = []; // 上传回执（file 块）
-  stt.SpeechToText? _speech;
 
   @override
   void initState() {
@@ -395,35 +394,12 @@ class _ChatViewState extends State<_ChatView> {
     }
   }
 
+  /// 复测 #16：并入共享 SkVoice（此前自带一份 STT 初始化，同样吃
+  /// recognizer_not_available；且「点停止」也要先过一遍 initialize）。
+  /// 失败分类提示收敛进 SkVoice（权限类点按直达系统设置）。
   Future<void> _voice() async {
-    final s = _speech ??= stt.SpeechToText();
-    try {
-      final ok = await s.initialize();
-      if (!ok) {
-        widget.store.run(() async => throw Exception('设备不支持语音识别'), fail: '语音');
-        return;
-      }
-      if (s.isListening) {
-        await s.stop();
-        if (mounted) setState(() {});
-        return;
-      }
-      await s.listen(
-        localeId: 'zh_CN',
-        onResult: (r) {
-          final t = r.recognizedWords;
-          if (t.isNotEmpty) {
-            _input
-              ..text = t
-              ..selection = TextSelection.collapsed(offset: t.length);
-            if (r.finalResult && mounted) setState(() {});
-          }
-        },
-      );
-      if (mounted) setState(() {});
-    } catch (e) {
-      widget.store.run(() async => throw Exception('$e'), fail: '语音初始化失败');
-    }
+    await SkVoice.toggle(context, target: _input, platform: 'DSH');
+    if (mounted) setState(() {});
   }
 
   @override
@@ -498,7 +474,7 @@ class _ChatViewState extends State<_ChatView> {
           controller: _input,
           steer: _steer,
           hasFiles: _pendingFiles.isNotEmpty,
-          listening: _speech?.isListening ?? false,
+          listening: SkVoice.isListening,
           onSteerToggle: () => setState(() => _steer = !_steer),
           onSend: _send,
           onUpload: _upload,

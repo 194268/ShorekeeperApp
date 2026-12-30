@@ -66,5 +66,9 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>语音听写需要使用麦克风把你说的话转成文字（识别结果只填入输入框）。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>语音听写需要系统语音识别服务把录音转成文字。</string>
 </dict>
 </plist>

@@ -11,20 +11,33 @@
  *   4. 执行模式切换（session/set_mode）、打断（session/cancel）
  *   5. 额度上报（`agy usage --json` 轮询，best-effort）
  *
- * 线协议（与 App 侧 AgyConnectorClient 逐帧对齐）：
+ * 线协议（与 App 侧 AgyConnectorClient 逐帧对齐；复测 #16 扩展）：
  *   ws://<host>:<port>/agy   首帧鉴权
  *   → {"type":"auth","token":"..."}          ← {"type":"auth_ok"} / auth_denied
  *   → {"type":"list"}                        ← {"type":"sessions","items":[...]}
- *   → {"type":"open","sessionId":"..."}      ← session/load 重放为 turn 帧 + turn_end
+ *   → {"type":"new"}                         ← {"type":"session_new","sessionId":"..."}
+ *   → {"type":"open","sessionId":"..."}      ← session/load 重放为 turn 帧 + history_end
  *   → {"type":"prompt","sessionId":"...","text":"..."}
  *   → {"type":"interrupt","sessionId":"..."}
  *   → {"type":"set_mode","sessionId":"...","mode":"..."}      （可选）
  *   → {"type":"approval_answer","id":"...","optionId":"..."}
- *   ← {"type":"turn","sessionId":"...","kind":"text|thinking|step","text":"..."}
- *   ← {"type":"turn_end","sessionId":"..."}
+ *   ← {"type":"turn","sessionId":"...","kind":"user|text|thinking|step|system","text":"..."}
+ *   ← {"type":"turn_end","sessionId":"...","stopReason"?}
+ *   ← {"type":"history_end","sessionId":"..."}               （open 重放收束帧）
  *   ← {"type":"approval","id":"...","title":"...","body":"...","options":[{"id","label"}]}
  *   ← {"type":"approval_done","id":"..."}
  *   ← {"type":"usage","fiveHourPct":12,"weekPct":34}          （可选）
+ *
+ * 复测 #16 变更：
+ *   - session/new 支持（App 侧「新会话」；旧版只能打开已有会话）；
+ *   - session/load 重放现在原样转发 user_message_chunk（kind=user），
+ *     App 端「点开历史会话看到内容」靠它；
+ *   - open 完成后补发 history_end 收束帧（重放通知先于 load 响应到达）；
+ *   - 会话列表两级兜底：主进程 session/list 失败/为空 → 短命 agy acp 进程
+ *     （doc 14 §4：长命进程的 session/list 会过期，列表须短命进程刷新）→
+ *     本地 ~/.gemini/antigravity-cli 目录扫描；
+ *   - elicitation/create（表单问答）App 暂无渲染面 → 以 {action:'cancel'}
+ *     回绝并记录（绝不编造答案）。
  *
  * 可选加密：--secret <口令> 后所有帧变为
  *   {"type":"enc","iv":"b64","tag":"b64","data":"b64"}
@@ -177,7 +190,14 @@ class AcpProcess {
       if (this.onPermission) this.onPermission(msg.id, msg.params || {});
       return;
     }
-    // 其余服务器→客户端请求/通知：记录（可扩展 elicitation/create 等）
+    // 复测 #16：elicitation/create（表单问答）App 暂无渲染面——以 cancel
+    // 回绝（绝不编造答案），回合不至于悬挂。
+    if (msg.method === 'elicitation/create') {
+      log('elicitation/create（表单问答）→ App 暂不支持，已取消');
+      this.answer(msg.id, { action: 'cancel' });
+      return;
+    }
+    // 其余服务器→客户端请求/通知：记录（可扩展）
     if (msg.method) log(`[agy] ${msg.method}（未处理，已记录）`);
   }
 
@@ -219,8 +239,11 @@ acp.onExit = () => { /* 让下一次 request() 重新 spawn */ };
 // ---------- ACP ↔ App 帧翻译 ----------
 
 // session/update 的 update 变体 → turn 帧 kind
+// 复测 #16：user_message_chunk（session/load 重放里用户自己的历史消息）
+// 也转发——App 端「点开历史会话看到完整内容」靠它。
 function updateKind(u) {
   switch (u.sessionUpdate) {
+    case 'user_message_chunk': return 'user';
     case 'agent_message_chunk': return 'text';
     case 'agent_thought_chunk': return 'thinking';
     case 'tool_call': return 'step';
@@ -243,21 +266,55 @@ async function ensureInit() {
   }, 20000);
 }
 
-async function acpListSessions() {
-  await ensureInit();
+function normalizeSessions(r) {
+  const list = Array.isArray(r) ? r : (r && r.sessions) || [];
+  return list.map((s) => ({
+    id: s.sessionId || s.id || '',
+    title: s.title || s.displayName || s.sessionId || '未命名',
+    updatedAt: s.updatedAt || s.updated_at || null,
+  })).filter((s) => s.id);
+}
+
+/** 短命 agy acp 进程拉列表（doc 14 §4：长命进程的 session/list 会过期） */
+async function listViaShortLived() {
+  const one = new AcpProcess();
   try {
-    const r = await acp.request('session/list', {}, 15000);
-    const list = Array.isArray(r) ? r : (r && r.sessions) || [];
-    return list.map((s) => ({
-      id: s.sessionId || s.id || '',
-      title: s.title || s.displayName || s.sessionId || '未命名',
-      updatedAt: s.updatedAt || s.updated_at || null,
-    })).filter((s) => s.id);
-  } catch (e) {
-    // 短命进程/方法缺失 → 退回本地会话目录扫描（best-effort，doc 14 §4）
-    log(`session/list 不可用（${e.message}）——退回本地目录扫描`);
-    return scanLocalSessions();
+    one.start();
+    await one.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { elicitation: { form: {} } },
+    }, 20000);
+    const r = await one.request('session/list', {}, 20000);
+    return normalizeSessions(r);
+  } finally {
+    one.dispose();
   }
+}
+
+async function acpListSessions() {
+  // 一级：主进程 session/list（最便宜）
+  try {
+    await ensureInit();
+    const r = await acp.request('session/list', {}, 15000);
+    const items = normalizeSessions(r);
+    if (items.length > 0) return items;
+    log('session/list 返回空——尝试短命进程刷新');
+  } catch (e) {
+    log(`主进程 session/list 不可用（${e.message}）——尝试短命进程`);
+  }
+  // 二级：短命 agy acp 进程（列表新鲜度兜底）
+  try {
+    const items = await listViaShortLived();
+    if (items.length > 0) {
+      log(`短命进程 session/list 成功：${items.length} 条`);
+      return items;
+    }
+  } catch (e) {
+    log(`短命进程 session/list 也不可用（${e.message}）`);
+  }
+  // 三级：本地会话目录扫描（best-effort，doc 14 §4）
+  log('退回本地目录扫描');
+  return scanLocalSessions();
 }
 
 function scanLocalSessions() {
@@ -395,9 +452,13 @@ server.on('upgrade', (req, socket) => {
 
 async function handleAppFrame(client, msg) {
   // —— 鉴权（首帧必须 auth）——
+  // 复测 #16：timingSafeEqual 要求等长——不等长直接抛异常 → auth_denied
+  // 发不出去，App 侧只会「鉴权超时」（输错 token 的静默失败形态）。
+  const safeEqual = (a, b) =>
+    a.length === b.length && crypto.timingSafeEqual(a, b);
   if (!client.authed) {
     if (msg.type === 'auth' && typeof msg.token === 'string' &&
-        crypto.timingSafeEqual(Buffer.from(msg.token), Buffer.from(TOKEN))) {
+        safeEqual(Buffer.from(msg.token), Buffer.from(TOKEN))) {
       client.authed = true;
       clients.add(client);
       sendTo(client, { type: 'auth_ok' });
@@ -417,16 +478,32 @@ async function handleAppFrame(client, msg) {
       sendTo(client, { type: 'sessions', items });
       break;
     }
+    case 'new': {
+      // 复测 #16：新会话（session/new）——App「新会话」按钮的后端。
+      try {
+        await ensureInit();
+        const r = await acp.request('session/new', { cwd: CWD, mcpServers: [] }, 60000);
+        const sid = (r && (r.sessionId || r.id)) || '';
+        if (!sid) throw new Error('session/new 未返回 sessionId');
+        sendTo(client, { type: 'session_new', sessionId: sid });
+        log(`新会话：${sid}`);
+      } catch (e) {
+        sendTo(client, { type: 'error', code: 'session_new_failed', message: e.message });
+      }
+      break;
+    }
     case 'open': {
       const sid = String(msg.sessionId || '');
       try {
         await ensureInit();
+        // ACP session/load：重放历史经 session/update 通知（先于本响应到达）
         await acp.request('session/load', { sessionId: sid, cwd: CWD, mcpServers: [] }, 60000);
-        sendTo(client, { type: 'turn', sessionId: sid, kind: 'text', text: '（已加载会话——历史重放完成）' });
-        sendTo(client, { type: 'turn_end', sessionId: sid });
+        // 复测 #16：收束帧——App 端据此停止「重放中」指示；不再注入假文本
+        sendTo(client, { type: 'history_end', sessionId: sid });
+        log(`会话已加载（重放完成）：${sid}`);
       } catch (e) {
-        sendTo(client, { type: 'turn', sessionId: sid, kind: 'text', text: `（会话加载失败：${e.message}）` });
-        sendTo(client, { type: 'turn_end', sessionId: sid });
+        sendTo(client, { type: 'turn', sessionId: sid, kind: 'system', text: `（会话加载失败：${e.message}）` });
+        sendTo(client, { type: 'history_end', sessionId: sid });
       }
       break;
     }
@@ -443,7 +520,7 @@ async function handleAppFrame(client, msg) {
         }, 30 * 60 * 1000); // 长回合：30 分钟上限（审批等待也含在内）
         sendTo(client, { type: 'turn_end', sessionId: sid, stopReason: result && result.stopReason });
       } catch (e) {
-        sendTo(client, { type: 'turn', sessionId: sid, kind: 'text', text: `（发送失败：${e.message}）` });
+        sendTo(client, { type: 'turn', sessionId: sid, kind: 'system', text: `（发送失败：${e.message}）` });
         sendTo(client, { type: 'turn_end', sessionId: sid });
       }
       break;

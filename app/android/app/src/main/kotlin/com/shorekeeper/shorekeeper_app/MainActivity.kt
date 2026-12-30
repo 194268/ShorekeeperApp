@@ -87,6 +87,19 @@ class MainActivity : FlutterActivity() {
                         }.start()
                     }
                     "launchTailscale" -> result.success(launchTailscale())
+                    // 语音听写失败引导（复测 #16）：跳系统设置的应用详情页
+                    "openAppSettings" -> {
+                        try {
+                            startActivity(
+                                Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                    .setData(android.net.Uri.fromParts("package", packageName, null))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("open_failed", e.message, null)
+                        }
+                    }
                     // Antigravity 登录/工作台：Custom Tabs 外部浏览器（Chrome Cookie 全局共享）
                     "launchCustomTab" -> {
                         val url = call.argument<String>("url") ?: ""

@@ -1039,8 +1039,9 @@ class _EmptyChatState extends State<_EmptyChat> {
     }
   }
 
+  /// 复测 #16：失败分类提示收敛进 SkVoice（权限类点按直达系统设置）。
   Future<void> _voice() async {
-    await SkVoice.toggle(_input, onError: widget.onToast);
+    await SkVoice.toggle(context, target: _input, platform: 'ZCode');
     if (mounted) setState(() {});
   }
 
@@ -1469,8 +1470,9 @@ class _V4ChatViewState extends State<_V4ChatView> {
   }
 
   /// 复测 #15 项 2：语音输入（共享 SkVoice；结果填输入框不自动发送）。
+  /// 复测 #16：失败分类提示收敛进 SkVoice（权限类点按直达系统设置）。
   Future<void> _voice() async {
-    await SkVoice.toggle(_input, onError: widget.onToast);
+    await SkVoice.toggle(context, target: _input, platform: 'ZCode');
     if (mounted) setState(() {});
   }
 

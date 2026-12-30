@@ -102,15 +102,21 @@ PC 侧跑一个薄连接器 spawn `agy acp`，把 ACP 事件翻成 JSON 帧经 W
 
 3. 手机（同一 Tailscale/LAN）：AG Shell → 连接器卡 → 填
    `ws://<PC 的 Tailscale IP>:9471/agy` + token（+ secret）→ 连接 →
-   会话列表 / 流式回复 / 审批卡 / 发言（含语音输入）在 App 内操作。
+   侧栏会话列表 / 新会话 / 流式回复 / 审批卡 / 发言（含语音输入）在 App 内
+   操作。连接成功即记住 URL/token；**PC 重启后旧 token 失效，App 会显式
+   提示重新输入**（不会静默失败）。
 
    连接器实现细节与线协议逐帧说明见 `tooling/agy_connector.js` 头注释；
    契约原文 = doc 14 §6。已实现能力：会话列表（session/list，失败退回
-   `~/.gemini/antigravity-cli` 目录扫描）、open = session/load 重放、
-   流式 turn 帧（text/thinking/step）、审批转发（绝不代答）、
-   `set_mode` 执行模式切换、interrupt、usage 上报、AES-GCM 可选加密。
-   未验证点：`agy acp` Windows 下的可用性（官方未记载，连接器会给出
-   精确 spawn 错误）——ACP 会话面的活体验证需在 PC 上跑起连接器后进行。
+   短命 agy acp 进程刷新——长命进程的列表会过期——再退回
+   `~/.gemini/antigravity-cli` 目录扫描）、`new` = session/new（App 侧
+   「新会话」）、open = session/load 历史重放（user/text 块原样转发 +
+   history_end 收束）、流式 turn 帧（user/text/thinking/step）、
+   审批转发（绝不代答）、`set_mode` 执行模式切换、interrupt、usage 上报、
+   AES-GCM 可选加密。复测 #16 端到端冒烟（假 agy + 真 WS 客户端）：
+   auth_ok→list→session_new→open 重放→prompt 流式全链路通过。
+   未验证点：真 `agy acp`（Windows 官方未记载，连接器会给出精确 spawn
+   错误）——ACP 会话面的活体验证需在 PC 上跑起连接器后进行。
 
 **路线 B：agy-remote PWA（社区成熟方案，终端镜像形态）**
 

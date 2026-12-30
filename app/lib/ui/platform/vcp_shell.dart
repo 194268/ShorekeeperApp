@@ -628,8 +628,9 @@ class _VcpShellState extends State<VcpShell> {
   // ═══════════════ 输入栏（复测 #5：打断按钮移到此处） ═══════════════
 
   /// 复测 #15 项 5：语音输入（共享 SkVoice；识别结果填输入框，不自动发送）。
+  /// 复测 #16：失败分类提示收敛进 SkVoice（权限类点按直达系统设置）。
   Future<void> _voice() async {
-    await SkVoice.toggle(_input, onError: _toast);
+    await SkVoice.toggle(context, target: _input, platform: 'VCP');
     if (mounted) setState(() {});
   }
 

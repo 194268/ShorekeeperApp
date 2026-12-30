@@ -470,3 +470,76 @@
 core 4 / dsh_client 34 / zcode_client 77（+5 附件与 workspace-config）/
 app 54（+7：v4_replay 4 + adapter 额度透传/工作区守卫/缺字节拒绝 3）
 = **169 全绿**；四包 analyze 0 error / 0 warning。
+
+## 5h. 第十轮真机复测（2 条，本轮收口）
+
+> 上轮（57b6d1d）6 项后用户真机复测提出：①三平台语音仍「初始化失败」；
+> ②AG 已连接但看不到交互/历史会话。
+
+### 项 1：语音输入「初始化失败」——上一轮补权限后仍失败的真根因
+
+- **真根因（插件源码级实证，speech_to_text 7.5.0 `SpeechToTextPlugin.kt`）**：
+  manifest 缺 `<queries>` 的 `android.speech.RecognitionService` intent 声明。
+  targetSDK 30+ 包可见性过滤使 `SpeechRecognizer.isRecognitionAvailable()`
+  的 queryIntentActivities 恒为空 → `completeInitialize()` 走
+  `recognizer_not_available` 错误路径 → Dart `initialize()` 抛
+  PlatformException → 被 UI 侧 catch 吃成「语音初始化失败」。**RECORD_AUDIO
+  授权再正确也必失败**——上一轮只补对了权限这半条。
+- 修复：
+  - **manifest 补 `<queries>`**（speech_to_text README「Android SDK 30 or
+    later」节逐字）+ BLUETOOTH_CONNECT（蓝牙耳机听写；未声明则插件请求恒被拒）；
+  - **SkVoice 重写**（voice_input.dart）：失败分类到可操作原因——
+    initialize 返回 false = 权限弹窗被拒（含永久拒绝）→ 提示**点按直达系统
+    设置**（MainActivity 新增 `openAppSettings`，POST_NOTIFICATIONS 同款
+    运行时弹窗语义由插件 initialize 内建）；`recognizer_not_available` =
+    无识别服务引擎（国产 ROM 常见）→ 指引安装/启用引擎；听写期错误
+    （网络/超时/无匹配）经 initialize 的 onError 回调透出（旧实现没注册
+    回调全被吞）；locale 解析 zh_CN→zh-CN 双形式归一化，不支持时跟随系统；
+  - **DSH 并入 SkVoice**（此前自带一份 STT 初始化，同样吃
+    recognizer_not_available；且「点停止」也要先过一遍 initialize）；
+  - iOS Info.plist 补 `NSMicrophoneUsageDescription` /
+    `NSSpeechRecognitionUsageDescription`（iOS 构建需要）。
+- 测试：`app/test/voice_input_test.dart` 4 用例（方法通道层模拟插件：
+  权限拒绝/无引擎/未知错误三类分类 + listen 以 SpeechListenOptions 发出）。
+
+### 项 2：AG「已连接但看不到交互/历史」——连接器与 App 会话层补齐
+
+- **连接器（tooling/agy_connector.js）**：
+  - **真 bug 修复**：鉴权 `timingSafeEqual` 对不同长度 token 直接抛异常 →
+    auth_denied 发不出去 → App 侧只会「鉴权超时」（输错 token 的静默失败
+    形态）。修为等长预判后比较，错 token 现在正确回 auth_denied；
+  - **session/new 支持**（`new` 帧 → `session_new` 回帧）——旧版只能打开
+    已有会话，「新会话」没有后端；
+  - **历史重放原样转发**：`user_message_chunk` → turn kind=user（旧版只
+    映射 agent 侧块，历史里用户自己的消息全被丢）；open 完成补发
+    `history_end` 收束帧（重放通知先于 load 响应到达）；不再注入
+    「（已加载会话）」假文本；
+  - **会话列表两级兜底**：主进程 session/list 失败/为空 → **短命 agy acp
+    进程**刷新（doc 14 §4：长命进程的 session/list 会过期）→ 本地目录扫描；
+  - elicitation/create（表单问答）以 `{action:'cancel'}` 回绝（App 无渲染
+    面，绝不编造答案），回合不至于悬挂。
+- **App 侧（AgyConnectorClient 重写 + AG Shell 重写为对话范式）**：
+  - **token 生命周期**：连接器每次启动重新生成 token → PC 重启后旧 token
+    必失效。鉴权被拒 → `ConnectorState.needsAuth` + **擦除已存 token** +
+    琥珀提示卡要求重输（不再静默失败）；URL 持久化（shared_preferences）、
+    token/secret 持久化（加密 vault，命名空间 `agy.connector`）；有存档则
+    自动重连，被拒即显式提示；
+  - **会话转录模型**：turn 帧按 sessionId 累积 `List<AgyTurn>`
+    （user/text/thinking/step/system；同类流式合并，turn_end/history_end
+    收束）——「点开历史会话看到内容」= session/load 重放块进转录；
+  - **AG Shell**：连接控制台平铺页 → 与 DSH/ZCode 对齐的范式——左侧边栏
+    会话列表（历史+活跃、按最近更新排序、活跃高亮、新会话/刷新/工作台快捷）
+    + 对话流式区（user 右气泡/assistant Markdown 气泡/思考暗色/step 步骤条/
+    system 居中 + 流式呼吸光标 + 「正在重放历史」指示）+ 输入栏（输入+语音
+    （SkVoice）+ 发送/打断三态）+ 审批横幅卡置顶点按应答 + 额度行；Custom
+    Tabs 配对/探测/说明卡收进「连接前主页」（断开即见）；
+  - `newSession()` → `session_new` 回帧切 activeSessionId。
+- **端到端冒烟（假 agy + 真 WS 客户端）**：auth_ok→list→session_new→
+  open（user+text 重放+history_end）→prompt（流式+turn_end）全链路通过；
+  错长度 token → auth_denied 专项验证。脚本在隔离目录未入库。
+
+### 第十轮测试台账
+
+core 4 / dsh_client 34 / zcode_client 77 / app 63（+9：voice_input 4 +
+agy_connector_client 5 回环集成）= **178 全绿**；四包 analyze 0 error /
+0 warning（app 73 条 info 均为既有 SDK 弃用类）。

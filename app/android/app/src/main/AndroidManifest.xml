@@ -9,6 +9,20 @@
          旧 manifest 缺它 → 所有平台的语音入口 initialize() 必失败（DSH 的
          「语音」实际从未真正可用过）。运行时授权由 speech_to_text 引导。 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <!-- 复测 #16：蓝牙耳机听写需要（插件 initialize 时一并请求；未声明则
+         该项恒被拒，不影响本体识别，但蓝牙场景收音走不通） -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+
+    <!-- 复测 #16 真根因：targetSDK 30+ 的包可见性过滤下，
+         SpeechRecognizer.isRecognitionAvailable() 走 queryIntentActivities 查
+         RecognitionService——没有这条 <queries> 声明时查询结果恒为空 →
+         插件 initialize() 抛 recognizer_not_available，即使 RECORD_AUDIO 已
+         授权也必失败（speech_to_text README「Android SDK 30 or later」节）。 -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService"/>
+        </intent>
+    </queries>
 
     <application
         android:label="守岸人"
