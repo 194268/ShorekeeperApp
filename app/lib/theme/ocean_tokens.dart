@@ -99,6 +99,8 @@ extension OceanThemeX on ThemeData {
         core.AgentPlatform.dsh => AgentPlatformLike.dsh,
         core.AgentPlatform.zcode => AgentPlatformLike.zcode,
         core.AgentPlatform.antigravity => AgentPlatformLike.antigravity,
+        // VCP 无自有色板——按 AG 档处理（角标蓝色系，复测 #17 项 5）。
+        core.AgentPlatform.vcp => AgentPlatformLike.antigravity,
       },
       brightness);
 }

@@ -206,6 +206,7 @@ class CompletionNotify with WidgetsBindingObserver {
         AgentPlatform.dsh => 'DSH',
         AgentPlatform.zcode => 'ZCode',
         AgentPlatform.antigravity => 'AG',
+        AgentPlatform.vcp => 'VCP',
       };
 
   void _fire(String platform, String title, String status,

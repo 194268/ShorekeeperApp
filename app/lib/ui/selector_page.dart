@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
@@ -65,7 +67,10 @@ class _SelectorPageState extends State<SelectorPage> {
             ZcodeShell(controller: widget.controller, initialSession: session?.sessionId),
             motion: PageMotion.drift);
       case PlatformId.ag:
-        await pushPage(context_, AgShell(controller: widget.controller), motion: PageMotion.drop);
+        await pushPage(
+            context_,
+            AgShell(controller: widget.controller, initialSession: session?.sessionId),
+            motion: PageMotion.drop);
     }
   }
 
@@ -76,10 +81,16 @@ class _SelectorPageState extends State<SelectorPage> {
       builder: (_) => _UnifiedSearchSheet(controller: widget.controller),
     );
     if (hit == null || !mounted) return;
+    if (hit.platform == AgentPlatform.vcp) {
+      // VCP 无深链参数——进 Shell 后在话题列表点选（复测 #17 项 5）。
+      await pushPage(context, VcpShell(controller: widget.controller), motion: PageMotion.rise);
+      return;
+    }
     final skin = switch (hit.platform) {
       AgentPlatform.dsh => PlatformSkin.dsh,
       AgentPlatform.zcode => PlatformSkin.zcode,
       AgentPlatform.antigravity => PlatformSkin.ag,
+      AgentPlatform.vcp => PlatformSkin.vcp,
     };
     await _enter(skin, session: hit);
   }
@@ -636,7 +647,9 @@ class _PlatformOrbState extends State<_PlatformOrb> with SingleTickerProviderSta
     final detail = switch (id) {
       PlatformId.dsh => widget.app.dsh.currentEndpoint == null ? '首次进入填写地址' : null,
       PlatformId.zcode => widget.app.zcode.hasJwt ? '已登录 z.ai' : '待登录 / 配对',
-      PlatformId.ag => widget.app.antigravity.hasInstance ? '已配对实例' : '待配对实例',
+      PlatformId.ag => widget.app.antigravity.connector.savedUrl.isEmpty
+          ? '未连接连接器'
+          : (widget.app.antigravity.connector.connected ? '连接器在线' : '连接器待连'),
     };
     return (kind.label, kind, detail);
   }
@@ -1134,6 +1147,12 @@ class _UnifiedSearchSheet extends StatefulWidget {
 class _UnifiedSearchSheetState extends State<_UnifiedSearchSheet> {
   String _q = '';
 
+  /// DSH 全文检索命中（复测 #17 项 5）：标题过滤覆盖不了「只记得说过什么」
+  /// 的会话——引擎 `session/search` 全文命中并入结果（snippet 进 subtitle）。
+  List<AgentSessionSummary> _fullTextHits = [];
+  Timer? _ftDebounce;
+  bool _ftLoading = false;
+
   @override
   void initState() {
     super.initState();
@@ -1141,8 +1160,39 @@ class _UnifiedSearchSheetState extends State<_UnifiedSearchSheet> {
   }
 
   @override
+  void dispose() {
+    _ftDebounce?.cancel();
+    super.dispose();
+  }
+
+  void _onQuery(String v) {
+    setState(() => _q = v);
+    _ftDebounce?.cancel();
+    if (v.trim().isEmpty) {
+      _fullTextHits = [];
+      return;
+    }
+    _ftDebounce = Timer(const Duration(milliseconds: 420), _fetchFullText);
+  }
+
+  Future<void> _fetchFullText() async {
+    final q = _q.trim();
+    if (q.isEmpty) return;
+    if (mounted) setState(() => _ftLoading = true);
+    try {
+      final hits = await widget.controller.searchDshFullText(q);
+      if (!mounted || _q.trim() != q) return;
+      setState(() {
+        _fullTextHits = hits;
+        _ftLoading = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _ftLoading = false);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final hits = _filter();
     return Container(
       constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.7),
       decoration: const BoxDecoration(
@@ -1172,7 +1222,7 @@ class _UnifiedSearchSheetState extends State<_UnifiedSearchSheet> {
               filled: true,
               fillColor: Colors.white.withValues(alpha: 0.06),
             ),
-            onChanged: (v) => setState(() => _q = v),
+            onChanged: _onQuery,
           ),
           const SizedBox(height: 8),
           Flexible(
@@ -1188,17 +1238,28 @@ class _UnifiedSearchSheetState extends State<_UnifiedSearchSheet> {
                     ),
                   );
                 }
+                final hits = _merged();
                 return ListView(
                   shrinkWrap: true,
                   padding: const EdgeInsets.only(bottom: 12),
                   children: [
                     for (final s in hits) _row(context, s),
-                    if (hits.isEmpty)
+                    if (hits.isEmpty && !_ftLoading)
                       const Padding(
                         padding: EdgeInsets.all(18),
                         child: Center(
                           child: Text('没有匹配的会话',
                               style: TextStyle(color: Tech.inkFaint, fontSize: 12.5)),
+                        ),
+                      ),
+                    if (_ftLoading)
+                      const Padding(
+                        padding: EdgeInsets.all(10),
+                        child: Center(
+                          child:
+                              SizedBox.square(
+                            dimension: 15,
+                            child: CircularProgressIndicator(strokeWidth: 1.6)),
                         ),
                       ),
                   ],
@@ -1211,14 +1272,28 @@ class _UnifiedSearchSheetState extends State<_UnifiedSearchSheet> {
     );
   }
 
-  List<AgentSessionSummary> _filter() {
+  /// 跨平台合并（复测 #17 项 5）：四平台全部会话（DSH/ZCode 适配器 +
+  /// AG 连接器 + VCP topics，AppController.refreshSessions 已聚合）本地
+  /// 标题/副标题过滤 + DSH 全文命中并入（按 platform/sessionId 去重，
+  /// 按最近活跃排序）。
+  List<AgentSessionSummary> _merged() {
     final all = widget.controller.sessions.toList()
       ..sort((a, b) => b.lastActiveAt.compareTo(a.lastActiveAt));
-    if (_q.trim().isEmpty) return all;
-    final lq = _q.trim().toLowerCase();
-    return all.where((s) =>
-        s.title.toLowerCase().contains(lq) ||
-        (s.subtitle ?? '').toLowerCase().contains(lq)).toList();
+    final q = _q.trim();
+    if (q.isEmpty) return all;
+    final lq = q.toLowerCase();
+    final local = all
+        .where((s) =>
+            s.title.toLowerCase().contains(lq) ||
+            (s.subtitle ?? '').toLowerCase().contains(lq))
+        .toList();
+    final seen = {for (final s in local) '${s.platform.name}/${s.sessionId}'};
+    final merged = [
+      ...local,
+      for (final h in _fullTextHits)
+        if (!seen.contains('${h.platform.name}/${h.sessionId}')) h,
+    ]..sort((a, b) => b.lastActiveAt.compareTo(a.lastActiveAt));
+    return merged;
   }
 
   Widget _row(BuildContext context, AgentSessionSummary s) {
@@ -1226,6 +1301,7 @@ class _UnifiedSearchSheetState extends State<_UnifiedSearchSheet> {
       AgentPlatform.dsh => PlatformSkin.dsh,
       AgentPlatform.zcode => PlatformSkin.zcode,
       AgentPlatform.antigravity => PlatformSkin.ag,
+      AgentPlatform.vcp => PlatformSkin.vcp,
     };
     return ListTile(
       dense: true,

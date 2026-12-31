@@ -5,13 +5,16 @@ import 'dart:typed_data';
 
 import 'events.dart' show SessionStatus;
 
-enum AgentPlatform { dsh, zcode, antigravity }
+/// 会话来源平台。vcp = VCPChat 黑海岸桥的会话（无独立适配器——桥数据面
+/// 直连，AppController 在统一列表里并入其 topics；复测 #17 项 5）。
+enum AgentPlatform { dsh, zcode, antigravity, vcp }
 
 extension AgentPlatformX on AgentPlatform {
   String get label => switch (this) {
         AgentPlatform.dsh => 'DSH',
         AgentPlatform.zcode => 'ZCode',
         AgentPlatform.antigravity => 'Antigravity',
+        AgentPlatform.vcp => 'VCP',
       };
 }
 

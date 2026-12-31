@@ -218,6 +218,20 @@ class PlatformSkin {
     bgBottom: Color(0xFF12245A),
   );
 
+  /// VCP 平台皮肤（复测 #17 项 5：仅统一搜索/列表角标用——主页轮播 `all`
+  /// 仍是三平台，VCP 经 VCP orb 进入）。
+  static const vcp = PlatformSkin(
+    id: PlatformId.ag,
+    title: 'VCP',
+    tagline: '黑海岸 · VCPChat',
+    primary: Color(0xFF4FD8FF),
+    accent: Color(0xFF8CF1FF),
+    glow: Color(0xFF2BA3C9),
+    bgTop: Color(0xFF04121C),
+    bgMid: Color(0xFF062033),
+    bgBottom: Color(0xFF0A3050),
+  );
+
   static const List<PlatformSkin> all = [dsh, zcode, ag];
 
   static PlatformSkin of(PlatformId id) => all.firstWhere((s) => s.id == id);

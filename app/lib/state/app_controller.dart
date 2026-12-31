@@ -11,6 +11,7 @@ import '../adapters/zcode_adapter.dart';
 import '../guard/approval_notify.dart';
 import '../guard/guard_controller.dart';
 import '../notify/completion_notify.dart';
+import '../ui/voice_input.dart';
 import '../vault/secure_vault.dart';
 import '../vcp/vcp_bridge_client.dart';
 
@@ -93,12 +94,14 @@ class AppController extends ChangeNotifier {
     _bridgeToken = await vault.readSecret('bridge', 'token');
     await dsh.init(vault, ConsoleAdapterLog());
     registry.register(dsh);
+    // 语音二级引擎链（复测 #17 项 1）：设备无 RecognitionService 时，
+    // SkVoice 自动落到 DSH 引擎识别（PC 侧 SenseVoice 本地，ROM 解耦）。
+    SkVoice.remoteStt = dsh.speechDictate;
+    SkVoice.remoteSttAvailable = () => dsh.speechDictateAvailable;
     await zcode.init(vault, ConsoleAdapterLog());
     registry.register(zcode);
     await antigravity.init(vault, ConsoleAdapterLog());
     registry.register(antigravity);
-    // AG 主路径：Custom Tabs 外部浏览器（原生 launchCustomTab 通道）
-    antigravity.customTabsLauncher = _launchCustomTabs;
     // 复测 #14 项 1：合并流丢平台语境 → 改按适配器逐一订阅，
     // 审批提示才能带上「DSH：」「ZCode：」平台标注。
     for (final adapter in registry.adapters) {
@@ -106,6 +109,7 @@ class AppController extends ChangeNotifier {
         AgentPlatform.dsh => 'DSH',
         AgentPlatform.zcode => 'ZCode',
         AgentPlatform.antigravity => 'AG',
+        AgentPlatform.vcp => 'VCP',
       };
       _eventSubs.add(adapter.events.listen((e) {
         if (e is ApprovalRequestEvent) {
@@ -187,12 +191,57 @@ class AppController extends ChangeNotifier {
     _loadingSessions = true;
     notifyListeners();
     try {
-      _sessions = await registry.allSessions();
+      // 复测 #17 项 5：VCP 不是适配器（黑海岸桥数据面直连）——topics 在这里
+      // 并入统一列表。与适配器列表并行取；桥不可达时静默（VCP 行缺失不拖垮
+      // 其他平台）。30s TTL：SessionStateEvent 触发的刷新风暴不重复打桥。
+      final (adapterSessions, vcpTopics) = await (
+        registry.allSessions(),
+        _vcpTopicsCached(),
+      ).wait;
+      _sessions = [...adapterSessions, ...vcpTopics];
     } finally {
       _loadingSessions = false;
       notifyListeners();
     }
   }
+
+  DateTime? _vcpTopicsFetchedAt;
+  List<AgentSessionSummary> _vcpTopicRows = const [];
+
+  /// VCP topics → 统一会话行（桥 /api/topics）。topic 无时间戳——
+  /// lastActiveAt 用 epoch 沉底（按标题搜索命中为准，不霸占近期排序）。
+  Future<List<AgentSessionSummary>> _vcpTopicsCached() async {
+    final now = DateTime.now();
+    final cached = _vcpTopicsFetchedAt;
+    if (cached != null && now.difference(cached) < const Duration(seconds: 30)) {
+      return _vcpTopicRows;
+    }
+    final url = bridgeBaseUrl;
+    if (url == null || url.isEmpty) return _vcpTopicRows;
+    try {
+      final topics = await vcp.fetchTopics();
+      _vcpTopicRows = [
+        for (final tp in topics.topics)
+          if (tp.id.isNotEmpty)
+            AgentSessionSummary(
+              platform: AgentPlatform.vcp,
+              sessionId: tp.id,
+              title: tp.name.isEmpty ? '(未命名对话)' : tp.name,
+              status: SessionStatus.unknown,
+              lastActiveAt: DateTime.fromMillisecondsSinceEpoch(0),
+            ),
+      ];
+      _vcpTopicsFetchedAt = now;
+    } catch (_) {
+      // 桥不可达/超时：保留上次结果（若有），下次刷新再试。
+    }
+    return _vcpTopicRows;
+  }
+
+  /// DSH 全文检索（统一搜索 sheet 用；引擎 `session/search` ≤20 条，
+  /// 命中以会话标题缓存补标题，snippet 进 subtitle）。未连接返回空。
+  Future<List<AgentSessionSummary>> searchDshFullText(String query) =>
+      dsh.searchFullText(query);
 
   /// 连接 DSH —— 用户只填接入地址（如 http://100.102.28.66:3081），无需 token。
   Future<AuthResult> connectDsh(String address, {String? label}) async {
@@ -260,15 +309,6 @@ class AppController extends ChangeNotifier {
             '&client_id=client_P8X5CMWmlaRO9gyO-KSqtg'
             '&redirect_uri=${Uri.encodeComponent('https://zcode.z.ai/web-remote/callback')}'
             '&state=shorekeeper'));
-  }
-
-  Future<AuthResult> loginAntigravity(Uri url, {String? label}) async {
-    final r = await antigravity.loginFromUrl(url, label: label);
-    if (r.ok) {
-      _devices = await deviceMeta.load();
-    }
-    notifyListeners();
-    return r;
   }
 
   Future<void> logoutDsh() => forgetDsh();

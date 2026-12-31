@@ -753,6 +753,44 @@ class DshAdapter extends ChangeNotifier implements AgentAdapter {
   /// 当前 DSH base URL（未登录为 null）。守听服务据此派生 VCP 桥地址。
   String? get debugBaseUrl => _baseUrl;
 
+  /// DSH 全文检索（统一搜索 sheet 用，复测 #17 项 5）：引擎 `session/search`
+  /// ≤20 条命中。命中行以标题缓存补标题；snippet 进 subtitle。未连接返回空。
+  Future<List<AgentSessionSummary>> searchFullText(String query) async {
+    final client = _client;
+    if (client == null || !client.hasAuth || query.trim().isEmpty) {
+      return const [];
+    }
+    final r = await client.searchSessions(query);
+    final items = r['items'];
+    return [
+      if (items is List)
+        for (final it in items)
+          if (it is Map && it['sessionId'] != null)
+            AgentSessionSummary(
+              platform: platform,
+              sessionId: it['sessionId'].toString(),
+              title: _sessionTitles[it['sessionId'].toString()] ?? '（全文命中）',
+              subtitle: it['snippet']?.toString(),
+              status: SessionStatus.unknown,
+              lastActiveAt: DateTime.now(),
+            ),
+    ];
+  }
+
+  /// 语音听写后备是否可用（DSH 已连接）——SkVoice 无引擎设备的第二级引擎链。
+  bool get speechDictateAvailable => _client?.hasAuth ?? false;
+
+  /// PC 引擎听写（speech/catalog→prepare→transcribe 编排见 dsh_client）。
+  /// 抛错带可读中文（引擎语义化错误直接透传给 SkVoice 提示）。
+  Future<String> speechDictate(Uint8List wav) async {
+    final client = _client;
+    if (client == null || !client.hasAuth) {
+      throw DshRpcException('DSH 未连接——PC 引擎识别不可用',
+          code: 'speech_offline');
+    }
+    return client.speechDictate(wav);
+  }
+
   @override
   Future<void> dispose() async {
     _disposed = true;

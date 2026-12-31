@@ -3,7 +3,7 @@
 > 调研方式：官方文档站（antigravity.google/docs）+ PyPI 页面直抓验证；
 > GitHub 仓库页两次 ECONNRESET 未验证（归属取自 PyPI 元数据）。
 > 本篇回答三个问题：**`agy acp` 是什么、agy-remote 是什么、agy-acp 是什么**，
-> 以及**在守岸人 App 里怎么用、边界在哪**。日期：2026-12-28。
+> 以及**在守岸人 App 里怎么用、边界在哪**。日期：2026-12-28；复测 #17（2027-01-01）更新：固定 token、ACP config options（模型/思考/模式）、附件上传、Custom Tabs 路线移除。
 
 ## 1. 三者是什么（一句话 + 关系）
 
@@ -102,9 +102,12 @@ PC 侧跑一个薄连接器 spawn `agy acp`，把 ACP 事件翻成 JSON 帧经 W
 
 3. 手机（同一 Tailscale/LAN）：AG Shell → 连接器卡 → 填
    `ws://<PC 的 Tailscale IP>:9471/agy` + token（+ secret）→ 连接 →
-   侧栏会话列表 / 新会话 / 流式回复 / 审批卡 / 发言（含语音输入）在 App 内
-   操作。连接成功即记住 URL/token；**PC 重启后旧 token 失效，App 会显式
-   提示重新输入**（不会静默失败）。
+   侧栏会话列表 / 新会话 / 流式回复 / 审批卡 / 附件上传 / 模型·思考·模式
+   切换 / 发言（含语音输入）在 App 内操作。**token 固定**：首次启动生成后
+   持久化到 `~/.shorekeeper/agy-connector.json`，PC 重启不变——App 记住一次
+   即自动重连，无需重输；只有显式 `--rotate-token` 吊销后才需要重输
+   （App 会显式提示，不会静默失败）。复测 #17 起 Custom Tabs 远控页面/
+   探测操作台已整体移除——AG 唯一路径 = 本连接器。
 
    连接器实现细节与线协议逐帧说明见 `tooling/agy_connector.js` 头注释；
    契约原文 = doc 14 §6。已实现能力：会话列表（session/list，失败退回
@@ -134,4 +137,10 @@ PC 侧跑一个薄连接器 spawn `agy acp`，把 ACP 事件翻成 JSON 帧经 W
 - agy-remote 的 GitHub 仓库页（ECONNRESET ×2）——细节以 PyPI 页为准；
 - `agy acp` 除 `--process-per-session` 外的完整参数表（官方 reference 未列）；
 - Claude Code / Neovim 作为 ACP 客户端连 Antigravity：官方文档无记载；
-- `agy acp` 在 Windows 下的可用性未验证（agy-acp 适配器明确不支持 Windows）。
+- `agy acp` 在 Windows 下的可用性未验证（agy-acp 适配器明确不支持 Windows）；
+- Antigravity 经 ACP 暴露的 configOptions（model/thought_level 等）与 modes
+  的实际集合需 PC 活体验证（协议形状按官方 @agentclientprotocol/sdk schema
+  实现，Agent 未声明时 App 显示「ACP 未暴露」空态，不会崩）；
+- `speech/transcribe`（DSH 引擎语音面）已按 typert 逐键实现并信封级测试，
+  活体识别质量待真机复测（PC 侧 SenseVoice 首次使用会先 prepare 下载模型，
+  App 内有 6 分钟准备等待与进度提示）。

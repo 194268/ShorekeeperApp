@@ -4,7 +4,6 @@ import 'package:shorekeeper_core/shorekeeper_core.dart';
 import '../../design/effects.dart';
 import '../../design/tech_background.dart';
 import '../../design/tech_theme.dart';
-import '../../adapters/antigravity_adapter.dart';
 import '../../state/app_controller.dart';
 import '../portal_button.dart';
 import '../toast.dart';
@@ -606,13 +605,16 @@ class _ConnectionPanel extends StatelessWidget {
                   }
                 }),
                 _line(context, PlatformSkin.ag, controller.antigravity.status.value, () async {
+                  // #17 项 4：AG 唯一路径 = 连接器——重连 = 凭存档自动重连。
                   await controller.antigravity.restoreOnBoot();
-                  final o = await controller.antigravity.probeInstance();
                   if (context.mounted) {
+                    final c = controller.antigravity.connector;
                     SkToast.show(context,
                         platform: 'AG',
-                        message: '探针：${o.detail}',
-                        error: o.state != AgPageState.ready);
+                        message: c.connected
+                            ? '连接器已在线'
+                            : (c.error ?? '连接器未连接——AG Shell 里填 URL/token'),
+                        error: !c.connected);
                   }
                 }),
               ],

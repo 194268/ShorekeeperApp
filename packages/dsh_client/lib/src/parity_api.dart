@@ -625,6 +625,68 @@ extension DshParityApi on DshClient {
         },
       });
 
+  /// 一步到位的听写编排（复测 #17 项 1，SkVoice 后备路径）：
+  /// catalog → selection 指定的 provider → 未就绪时 prepare 并轮询 catalog
+  /// （模型下载可能数分钟；默认上限 [prepareTimeout]）→ 校验 maxAudioBytes →
+  /// transcribe → 识别文本。
+  ///
+  /// [delay] 仅供测试注入（默认真实 sleep）。
+  Future<String> speechDictate(
+    Uint8List wav, {
+    Duration pollInterval = const Duration(seconds: 2),
+    Duration prepareTimeout = const Duration(minutes: 6),
+    Future<void> Function(Duration)? delay,
+  }) async {
+    Future<void> wait(Duration d) =>
+        delay != null ? delay(d) : Future<void>.delayed(d);
+    final catalog = DshSpeechCatalog.fromMap(await speechCatalog());
+    final providerId = catalog.selectionProviderId ??
+        (catalog.providers.isEmpty ? null : catalog.providers.first.id);
+    if (providerId == null || providerId.isEmpty) {
+      throw DshRpcException('引擎没有可用的识别 provider（speech/catalog 为空）',
+          code: 'speech_no_provider');
+    }
+    var provider = catalog.providerOf(providerId);
+    if (provider != null && !provider.ready) {
+      if (provider.failed) {
+        throw DshRpcException(
+            '识别模型准备失败：${provider.failedMessage ?? provider.phase}',
+            code: 'speech_prepare_failed');
+      }
+      // 启动/加入 Host 侧准备任务（幂等），轮询 catalog 直到 ready。
+      await speechPrepare(providerId);
+      final deadline = DateTime.now().add(prepareTimeout);
+      while (true) {
+        await wait(pollInterval);
+        if (DateTime.now().isAfter(deadline)) {
+          throw DshRpcException('识别模型准备超时（>${prepareTimeout.inMinutes} 分钟）——'
+              '可在 PC 引擎界面上查看下载进度',
+              code: 'speech_prepare_timeout');
+        }
+        final c2 = DshSpeechCatalog.fromMap(await speechCatalog());
+        provider = c2.providerOf(providerId);
+        if (provider == null) {
+          throw DshRpcException('识别 provider $providerId 已从 catalog 消失',
+              code: 'speech_no_provider');
+        }
+        if (provider.ready) break;
+        if (provider.failed) {
+          throw DshRpcException(
+              '识别模型准备失败：${provider.failedMessage ?? provider.phase}',
+              code: 'speech_prepare_failed');
+        }
+      }
+    }
+    if (catalog.maxAudioBytes > 0 && wav.length > catalog.maxAudioBytes) {
+      throw DshRpcException(
+          '录音超过引擎上限（${wav.length} > ${catalog.maxAudioBytes} 字节）——缩短时长后重试',
+          code: 'speech_too_large');
+    }
+    final r = await speechTranscribe(wav,
+        providerId: providerId, language: catalog.selectionLanguage);
+    return r['text']?.toString() ?? '';
+  }
+
   // ---------------------------------------------------------------- 反馈
 
   /// `messageFeedback/put`：request{sessionId, messageId, rating, ifVersion, note?, category?}。
@@ -785,4 +847,91 @@ extension DshParityApi on DshClient {
       _obj('cotTranslation/translate', {
         'request': {'text': text, 'targetLanguage': targetLanguage, if (sessionId != null) 'sessionId': sessionId},
       });
+}
+
+
+// ------------------------------------------------------------ speech/* 投影
+
+/// speech/providers 单项投影（官方 web 客户端 voice-input 同源形状）。
+class DshSpeechProvider {
+  DshSpeechProvider.fromMap(Map<String, dynamic> m)
+      : id = m['id']?.toString() ?? '',
+        name = m['name']?.toString() ?? '',
+        location = m['location']?.toString() ?? '',
+        languages = [
+          for (final l in (m['languages'] as List? ?? const [])) l.toString(),
+        ],
+        phase = switch (m['preparation']) {
+          Map p => p['phase']?.toString() ?? 'unprepared',
+          _ => 'unprepared',
+        },
+        downloadCompletedBytes = switch (m['preparation']) {
+          Map p => (p['completedBytes'] as num?)?.toInt(),
+          _ => null,
+        },
+        downloadTotalBytes = switch (m['preparation']) {
+          Map p => (p['totalBytes'] as num?)?.toInt(),
+          _ => null,
+        },
+        failedMessage = switch (m['preparation']) {
+          Map p => p['message']?.toString(),
+          _ => null,
+        };
+
+  final String id;
+  final String name;
+  final String location; // 'host-local' | 'cloud'
+  final List<String> languages;
+
+  /// ready|unprepared|standby|checking|loading|downloading|waking|failed|cancelled|cancelling
+  final String phase;
+  final int? downloadCompletedBytes;
+  final int? downloadTotalBytes;
+  final String? failedMessage;
+
+  bool get ready => phase == 'ready';
+  bool get failed => phase == 'failed';
+
+  /// 下载进度 0–100（非 downloading 态为 null）。
+  int? get downloadPercent =>
+      (downloadCompletedBytes != null &&
+              downloadTotalBytes != null &&
+              downloadTotalBytes! > 0)
+          ? ((downloadCompletedBytes! / downloadTotalBytes!) * 100)
+              .clamp(0, 100)
+              .round()
+          : null;
+}
+
+/// speech/catalog 投影：providers + 引擎侧持久的选择 + 音频限制。
+class DshSpeechCatalog {
+  DshSpeechCatalog.fromMap(Map<String, dynamic> m)
+      : maxAudioBytes = (m['maxAudioBytes'] as num?)?.toInt() ?? 0,
+        maxDurationSeconds = (m['maxDurationSeconds'] as num?)?.toDouble() ?? 0,
+        providers = [
+          if (m['providers'] is List)
+            for (final p in m['providers'] as List)
+              if (p is Map<String, dynamic>) DshSpeechProvider.fromMap(p),
+        ],
+        selectionProviderId = switch (m['selection']) {
+          Map s => s['providerId']?.toString(),
+          _ => null,
+        },
+        selectionLanguage = switch (m['selection']) {
+          Map s => s['language']?.toString(),
+          _ => null,
+        };
+
+  final int maxAudioBytes;
+  final double maxDurationSeconds;
+  final List<DshSpeechProvider> providers;
+  final String? selectionProviderId;
+  final String? selectionLanguage;
+
+  DshSpeechProvider? providerOf(String? id) {
+    for (final p in providers) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
 }

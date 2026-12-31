@@ -543,3 +543,145 @@ app 54（+7：v4_replay 4 + adapter 额度透传/工作区守卫/缺字节拒绝
 core 4 / dsh_client 34 / zcode_client 77 / app 63（+9：voice_input 4 +
 agy_connector_client 5 回环集成）= **178 全绿**；四包 analyze 0 error /
 0 warning（app 73 条 info 均为既有 SDK 弃用类）。
+
+## 5i. 第十一轮真机复测（5 条，本轮收口）
+
+> 上轮（690750a）2 项后用户真机复测提出 5 条：①语音仍初始化失败
+> （recognizerNotAvailable）；②AG 连接器固定 token；③AG 平台功能补全；
+> ④AG 固定走 agy acp CLI、清理并行路径；⑤主页跨平台搜索只能搜到 DSH。
+
+### 项 1：语音「recognizerNotAvailable」——分类器错位 + 设备无引擎的双修复
+
+- **真根因两层**：
+  1. **分类器错位**：speech_to_text 7.5.0 `SpeechToTextPlugin.kt
+     completeInitialize` 抛出的 PlatformException code 是 **camelCase 枚举
+     name `recognizerNotAvailable`**（message "Speech recognition not
+     available on this device"）——#10 的分类器按 snake_case
+     `recognizer_not_available` 匹配，永远落空 → 真机一直吃笼统文案
+     「语音初始化失败：…」（用户贴的原始报错与此逐字吻合，即实锤）。
+  2. **设备侧事实**：该错误 = `SpeechRecognizer.isRecognitionAvailable()==false`
+     且 `isOnDeviceRecognitionAvailable()==false` → 设备上**没有任何**
+     `android.speech.RecognitionService` 提供方。国产 ROM 无 GMS 的常态——
+     「安装 Google 语音服务」的旧指引对这类设备无解（Play 服务本身不存在）。
+  - 排除项：VCPChat 的 PC 侧识别（`modules/speechRecognizer.js`）走
+    puppeteer + Chrome Web Speech API = Google 云端，用户网络不可达——不采用。
+- **修复（两级引擎链，SkVoice 重写）**：
+  - 错误码 camelCase/snake_case 双匹配（`classifyInitCode`，测试锚点）；
+  - 第一级：系统 RecognitionService（speech_to_text）——有引擎的设备零成本；
+  - **第二级（本机真机可用的关键）：DSH 引擎识别后备**——设备无引擎时自动
+    切换：`record` 插件（纯平台 AudioRecord，零 Google 依赖）录 **16kHz 单声道
+    PCM16 WAV**（官方 web voice-input 客户端同款 canonical 形状）→ base64 →
+    **`speech/transcribe`**（引擎 `@deepseek-ai/dsh-experimental-api-speech-to-text`
+    实验面，PC 侧 SenseVoice 本地模型）→ 文本回填输入框（不自动发送）。
+    与手机 ROM 完全解耦。
+  - 编排在 dsh_client `speechDictate()`：catalog → selection 指定 provider →
+    未就绪时 `speech/prepare` 并轮询 catalog（模型下载可能数分钟，默认 6 分钟
+    上限；downloading 进度/失败 message 透传）→ maxAudioBytes 校验 →
+    transcribe。方法面（catalog/prepare/cancelPreparation/configure/follow/
+    transcribe）typert 逐键实证；`speech/*` 无 agentId lookup 参数（host 面）。
+  - 适配器 `DshAdapter.speechDictate/speechDictateAvailable`；AppController
+    init 装配 `SkVoice.remoteStt`。60s 硬上限计时器 + 权限拒绝跳系统设置不变。
+- pubspec 新增 `record: ^5.2.0`（Android/iOS 均无新权限需求，RECORD_AUDIO 既有）。
+- 测试：voice_input_test 8 用例（双拼法分类/无后备指引/后备录音回填全链路/
+  权限拒绝）；dsh_client speech_test 10 用例（信封形状/编排 ready 直发/
+  unprepared→prepare→轮询/failed 透传/超限拒绝/无 provider）。
+
+### 项 2：AG 连接器固定 token
+
+- **PC 侧**（tooling/agy_connector.js）：token 首次启动生成后持久化到
+  `~/.shorekeeper/agy-connector.json`，此后每次启动复用同一 token——PC 重启
+  后手机凭已存 token 直接重连，无需重输。`--token` 显式指定优先（同样落盘）；
+  `--rotate-token` 显式吊销重生成。本机实测：首启生成落盘 → 次启「复用已
+  持久化 token」日志 + 文件内容不变。
+- **App 侧**：既有「URL/token 持久化 + 存档自动重连」不动；auth_denied 语义
+  从「PC 重启常态」收窄为「显式吊销事件」（提示文案同步改写）。
+- App 端到端链路（connect → auth_ok → 自动存档 → disconnect → reconnectIfSaved）
+  由 agy_connector_client_test 既有回环覆盖。
+
+### 项 3：AG 平台功能补全（对照 DSH/ZCode 清单，ACP 能力逐项接线）
+
+- **取证**：本机 DSH 引擎 `node_modules/@agentclientprotocol/sdk`（ACP 官方
+  schema）+ `@deepseek-ai/dsh-acp/lib/types/model-control.d.ts`（标准
+  config-option 的服务端实现）——`session/set_config_option` 为 ACP 标准
+  方法，category 词表 `mode | model | model_config | thought_level`；
+  `session/new|load` 响应带 `modes`（SessionModeState）与 `configOptions`；
+  session/update 有 current_mode_update / config_option_update /
+  session_info_update / usage_update 变体；PromptRequest.prompt 接受
+  ContentBlock[]（text/image/resource）。
+- **连接器（tooling/agy_connector.js）**：
+  - session/new|load 响应的 modes+configOptions → `session_state` 帧；
+  - `set_config` 帧（session/set_config_option，布尔选项带 type）+ set_mode
+    回帧同步 session_state；
+  - session/update 四类会话级变体转发（模式/配置/标题/用量）；
+  - `prompt` 帧带 `attachments[{name,mime,b64}]` → ACP 内容块（图片 image /
+    文本内联 resource.text / 二进制 resource.blob）；纯函数自测覆盖三种块形。
+  - session/list 按 SessionInfo 逐键解析（旧实现把 ISO8601 updatedAt 当毫秒
+    → 时间显示恒空——修复为 ISO/毫秒双解析）。
+- **App**（AgyConnectorClient + AG Shell）：
+  - configOf/modesOf 投影 + `setConfig/setMode` 出站；
+  - composer「模型 · 思考 · 模式」chip + sheet：按类别分节、当前值 ✓、
+    布尔开关、Agent 未声明时明示「ACP 未暴露」；
+  - 附件（+ → file_selector ≤4 个 ≤8MB → chips → 发送时随 prompt 帧上传）；
+  - 侧栏搜索框（标题 + 转录全文过滤）、会话标题实时刷新（session_title）；
+  - 额度行增强：agy usage 轮询百分比 + usage_update 上下文 token 占用并存。
+- **对照清单落位**：文件上传 ✅（ACP 内容块内联）；模型选择/思考强度/模式切换
+  ✅（config options + modes，Agent 未暴露时诚实空态）；额度 ✅（usage 双源）；
+  审批 ✅（既有，多端 approval_done 收束）；会话管理 ✅（既有 list/open/new +
+  标题实时）；搜索 ✅（侧栏 + 统一搜索项 5）。活体待 PC 跑连接器复测
+  （agy acp Windows 可用性官方未验证——spawn 错误会精确透出）。
+
+### 项 4：AG 统一 `agy acp` CLI 路径，清理并行入口
+
+- **AntigravityAdapter 重写为连接器承载**：连接器客户端由适配器唯一持有
+  （此前 Shell 每次进入新建并重连，页面销毁即断）——连接跨页面持续，
+  restoreOnBoot 即自动重连；状态镜像（ready/connecting/needsAuth/idle →
+  AdapterStatus）；转录事件进统一 SessionStateEvent 流（首页刷新/回复完成
+  提醒自此覆盖 AG）；listSessions/openSession/history/sendMessage/
+  respondApproval/interrupt/switchModel 全部委托连接器。
+- **移除的并行路径**：Custom Tabs 配对（instance URL 正则/launcher 接线）、
+  openWorkbench、probeInstance/AgPageState/classifyAgResponse、快捷操作台
+  （探测/直达页面/复制 URL）、「为什么必须外部浏览器」说明卡——App 内不再
+  有任何 WebView/Custom Tabs 入口（ZCode OAuth 的 Custom Tabs 通道不受影响，
+  那是另一条腿）。AppController 删 `antigravity.customTabsLauncher` 接线；
+  loginFromUrl 保留但返回明确引导（「AG 唯一路径 = agy acp CLI 连接器」）。
+- **AG Shell 重构**：连接前主页 = 连接器表单 + 精简指南（单路线三步）；
+  连接后 = 侧栏会话（搜索/新会话/刷新/额度）+ 转录区 + composer（附件/语音/
+  配置 chip/发送打断）。旧 8 个组件类删除（_QuickOps/_StateCard/_ConnectHome
+  的 Custom Tabs 区段等）。设置页 AG 行改「连接器重连」语义；主页 AG 卡
+  详情改连接器状态。
+- 测试：antigravity_adapter_test 7 用例（状态镜像/listSessions 投影/open/
+  审批 optionId/interrupt/switchModel 类别映射/统一事件/loginFromUrl 引导/
+  未连接空列表）——旧 antigravity_probe_test（测已删 API）随之移除。
+
+### 项 5：主页跨平台搜索只能搜到 DSH
+
+- **根因（三处数据源缺口）**：
+  1. `AntigravityAdapter.listSessions()` 恒返回 `const []`——适配器还是
+     Custom Tabs 时代的壳，连接器里的会话从未进统一列表（本轮项 4 的重构
+     顺带修复：投影 connector.sessions）；
+  2. **VCP 根本不是适配器**（黑海岸桥数据面直连）——VCPChat 话题从未进
+     `registry.allSessions()`；
+  3. 搜索 sheet 只有本地标题过滤——DSH 引擎的全能力 `session/search` 全文
+     检索没有接进统一入口（只有 DSH 侧栏内部在用）。
+- **修复**：
+  - core：`AgentPlatform` 增 `vcp`（label 'VCP'；ocean_tokens 按 AG 档取色；
+    completion_notify/app_controller 标注补 VCP；PlatformSkin.vcp 皮肤仅用于
+    搜索角标——主页轮播 `all` 不变，VCP 仍经 orb 进入）；
+  - `AppController.refreshSessions` 并行聚合 `registry.allSessions()` +
+    **VCP topics**（桥 `/api/topics`，30s TTL 防刷新风暴，无时间戳用 epoch
+    沉底、靠标题命中）；
+  - 搜索 sheet 重写：本地标题/副标题过滤（四平台）+ **DSH 全文检索并入**
+    （420ms 防抖 → `session/search` ≤20 条，snippet 进 subtitle，按
+    platform/sessionId 去重）；
+  - 深链：DSH/ZCode 带 initialSession，AG 走连接器 openSession（新
+    initialSession 参数 + 连接就绪自动打开），VCP 进 Shell 后点选。
+- ZCode 行为复核：listSessions 投影 `_sessionRows`（V4 桥行缓存）——配对
+  在线时即进统一列表，无需额外接线（未配对时空是诚实状态）。
+
+### 第十一轮测试台账
+
+core 4 / dsh_client 44（+10 speech）/ zcode_client 77 / app 66（voice 8、
+agy_connector_client 8、antigravity_adapter 7）= **191 全绿**；四包 analyze
+0 error / 0 warning（app 46 条 info 均为既有 SDK 弃用类）。连接器
+`node --check` + 纯函数自测（ISO/毫秒解析、三种附件块形）+ 固定 token 落盘
+复用实测通过。

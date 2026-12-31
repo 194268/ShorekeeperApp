@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -116,6 +117,23 @@ void main() {
               {'type': 'turn_end', 'sessionId': sid, 'stopReason': 'end_turn'}));
         case 'approval_answer':
           ws.add(jsonEncode({'type': 'approval_done', 'id': m['id']}));
+        case 'set_config':
+          ws.add(jsonEncode({
+            'type': 'session_state',
+            'sessionId': m['sessionId'],
+            'configOptions': [
+              {
+                'id': m['configId'],
+                'name': '模型',
+                'category': 'model',
+                'currentValue': m['value'],
+                'options': [
+                  {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+                  {'value': 'claude-sonnet', 'name': 'Claude Sonnet'},
+                ],
+              }
+            ],
+          }));
       }
     };
   }
@@ -211,5 +229,157 @@ void main() {
       // 服务端应收到 approval_answer 帧
       return true;
     });
+  });
+
+  test('#17: session_state 帧 → modes/config 投影；set_config 出站帧形状', () async {
+    final setConfigs = <Map<String, dynamic>>[];
+    onFrame = (ws, m) {
+      switch (m['type']) {
+        case 'list':
+          ws.add(jsonEncode({'type': 'sessions', 'items': []}));
+        case 'new':
+          ws.add(jsonEncode({'type': 'session_new', 'sessionId': 'cfg1'}));
+          ws.add(jsonEncode({
+            'type': 'session_state',
+            'sessionId': 'cfg1',
+            'modes': {
+              'currentModeId': 'execute',
+              'availableModes': [
+                {'id': 'plan', 'name': '规划'},
+                {'id': 'execute', 'name': '执行'},
+              ],
+            },
+            'configOptions': [
+              {
+                'id': 'model',
+                'name': '模型',
+                'category': 'model',
+                'currentValue': 'gemini-3-pro',
+                'options': [
+                  {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+                  {'value': 'claude-sonnet', 'name': 'Claude Sonnet'},
+                ],
+              },
+              {
+                'id': 'thought',
+                'name': '思考强度',
+                'category': 'thought_level',
+                'currentValue': 'high',
+                'options': [
+                  {'value': 'low', 'name': '低'},
+                  {'value': 'high', 'name': '高'},
+                ],
+              },
+            ],
+          }));
+        case 'set_config':
+          setConfigs.add(m);
+          ws.add(jsonEncode({
+            'type': 'session_state',
+            'sessionId': 'cfg1',
+            'configOptions': [
+              {
+                'id': 'model',
+                'name': '模型',
+                'category': 'model',
+                'currentValue': 'claude-sonnet',
+                'options': [
+                  {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+                  {'value': 'claude-sonnet', 'name': 'Claude Sonnet'},
+                ],
+              }
+            ],
+          }));
+      }
+    };
+    await client.connect(url(), 'good', secret: '');
+    await pumpUntil(() => client.connected);
+    client.newSession();
+    await pumpUntil(() => client.modesOf('cfg1') != null,
+        reason: 'session_state.modes 应投影');
+    expect(client.modesOf('cfg1')!.currentModeId, 'execute');
+    expect(client.modesOf('cfg1')!.availableModes.length, 2);
+    final opts = client.configOf('cfg1');
+    expect(opts.length, 2);
+    final model = opts.firstWhere((o) => o.category == 'model');
+    expect(model.isSelect, isTrue);
+    expect(model.currentValue, 'gemini-3-pro');
+    expect(model.categoryLabel, '模型');
+
+    client.setConfig('cfg1', 'model', 'claude-sonnet');
+    await pumpUntil(() => setConfigs.isNotEmpty);
+    expect(setConfigs.single['configId'], 'model');
+    expect(setConfigs.single['value'], 'claude-sonnet');
+    expect(setConfigs.single.containsKey('boolean'), isFalse);
+    await pumpUntil(
+        () => client.configOf('cfg1').first.currentValue == 'claude-sonnet',
+        reason: 'set_config 回帧应刷新当前值');
+  });
+
+  test('#17: setConfig 布尔选项带 boolean 标记；sendPrompt 附件帧形状', () async {
+    final frames = <Map<String, dynamic>>[];
+    onFrame = (ws, m) {
+      frames.add(m);
+      if (m['type'] == 'list') {
+        ws.add(jsonEncode({'type': 'sessions', 'items': []}));
+      }
+    };
+    await client.connect(url(), 'good', secret: '');
+    await pumpUntil(() => client.connected);
+
+    client.setConfig('s', 'flag', true, isBoolean: true);
+    await pumpUntil(() => frames.any((f) => f['type'] == 'set_config'));
+    final cfg = frames.firstWhere((f) => f['type'] == 'set_config');
+    expect(cfg['boolean'], isTrue);
+    expect(cfg['value'], isTrue);
+
+    client.sendPrompt('s', '带附件', attachments: [
+      AgyPendingAttachment(
+          name: 'a.png',
+          mime: 'image/png',
+          bytes: Uint8List.fromList([1, 2, 3])),
+    ]);
+    await pumpUntil(() => frames.any((f) => f['type'] == 'prompt'));
+    final prompt = frames.lastWhere((f) => f['type'] == 'prompt');
+    final atts = prompt['attachments'] as List;
+    expect(atts.single['name'], 'a.png');
+    expect(atts.single['mime'], 'image/png');
+    expect(atts.single['b64'], base64Encode([1, 2, 3]));
+    expect(prompt['text'], '带附件');
+  });
+
+  test('#17: session_title 帧更新列表标题；usage 帧 token 与百分比并存', () async {
+    onFrame = (ws, m) {
+      if (m['type'] == 'list') {
+        ws.add(jsonEncode({
+          'type': 'sessions',
+          'items': [
+            {'id': 's9', 'title': '旧标题', 'updatedAt': 1730000000000},
+          ],
+        }));
+      }
+    };
+    await client.connect(url(), 'good', secret: '');
+    await pumpUntil(() => client.sessions.isNotEmpty);
+    expect(client.sessions.single.title, '旧标题');
+
+    serverSide!.add(jsonEncode({
+      'type': 'session_title',
+      'sessionId': 's9',
+      'title': '引擎生成的新标题',
+    }));
+    await pumpUntil(() => client.sessions.single.title == '引擎生成的新标题');
+
+    serverSide!.add(jsonEncode({
+      'type': 'usage',
+      'tokensUsed': 4000,
+      'tokensSize': 100000,
+      'fiveHourPct': 12,
+      'weekPct': 34,
+    }));
+    await pumpUntil(() => client.contextTokens != null);
+    expect(client.contextTokens!.used, 4000);
+    expect(client.contextTokens!.size, 100000);
+    expect(client.usage!.fiveHourPct, 12);
   });
 }
