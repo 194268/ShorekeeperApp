@@ -33,7 +33,7 @@ dependencies:
   # 语音后备路径的麦克风录音（复测 #17 项 1）：设备无 RecognitionService 时，
   # 本地录 16kHz 单声道 WAV → DSH 引擎 speech/transcribe（PC 侧 SenseVoice）。
   # record = 纯平台 AudioRecord/AVAudioRecorder，零 Google 依赖。
-  record: ^5.2.0
+  record: ^6.0.0
 
   # ZCode 附件三段式的 sha256 校验（复测 #15：begin checksum `sha256:<hex>`）
   crypto: ^3.0.6
