@@ -419,6 +419,47 @@ class DshStore extends ChangeNotifier {
         await open(nid);
       }, ok: '已从该处分叉出新对话', fail: '分叉失败');
 
+  /// #18 项 5：精确分叉点（dsh-go forkPointBeforePrompt 同款）——从
+  /// promptSeq-1 往回走，连续跳过「投递这条 prompt」的事件族
+  /// （turn/start、step/start、system/message、agent/inbox/spliced），
+  /// 返回最后一个不属于投递族的事件 seq；seq 断层或走到底 = null
+  /// （历史不完整，无法精确分叉）。
+  int? forkPointBeforePrompt(int promptSeq) {
+    const delivering = {
+      'turn/start',
+      'step/start',
+      'system/message',
+      'agent/inbox/spliced',
+    };
+    var expected = promptSeq - 1;
+    for (var i = _events.length - 1; i >= 0; i--) {
+      final e = _events[i];
+      if (e.seq >= promptSeq) continue;
+      if (e.seq != expected) return null;
+      expected--;
+      if (!delivering.contains(e.type)) return e.seq;
+    }
+    return null;
+  }
+
+  /// #18 项 5：编辑后重发 / 重新回答的协议层 = 在目标用户消息**之前**
+  /// fork（原对话原样保留，dsh-go 同款语义）→ 自动打开新分叉。
+  /// 返回新分叉的 sessionId；文本由调用方回填/重发。
+  Future<String> forkBeforeUserMessage(String sessionId, int userMsgSeq) async {
+    String nid = '';
+    await run(() async {
+      final cut = forkPointBeforePrompt(userMsgSeq);
+      if (cut == null) {
+        throw StateError('找不到精确分叉点（当前历史不完整）——可先用「从此处分叉」');
+      }
+      nid = await _need().forkSession(sessionId, atSeq: cut);
+      if (nid.isEmpty) throw const FormatException('session/fork 未返回 sessionId');
+      await refreshSessions();
+      await open(nid);
+    }, ok: '已在新分叉中打开（原对话保留）', fail: '分叉失败');
+    return nid;
+  }
+
   // ═══════════════════════════ 当前会话 ═══════════════════════════
 
   Future<void> open(String sessionId) async {

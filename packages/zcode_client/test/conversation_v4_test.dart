@@ -334,6 +334,35 @@ void main() {
       expect(r3.childSessionId, 'child-1');
     });
 
+    test('#18 项 5：entityId 与 actions（canEdit/canRetry/canFork）投影', () {
+      final r = V4Row({
+        'rowId': 5, 'turnId': 't', 'entityId': 'ent-5', 'kind': 'userInput',
+        'text': '原始问题',
+        'actions': {'canEdit': true, 'canRetry': false},
+      });
+      expect(r.entityId, 'ent-5');
+      expect(r.canEdit, isTrue);
+      expect(r.canRetry, isFalse);
+      expect(r.canFork, isNull, reason: '未声明 = 未知');
+
+      final rNoActions = V4Row({
+        'rowId': 6, 'turnId': 't', 'kind': 'assistantText', 'text': '答',
+      });
+      expect(rNoActions.entityId, isNull);
+      expect(rNoActions.canEdit, isNull);
+    });
+
+    test('#18 项 5：editUserQuery / retryTurn payload 形状（§9.3 zc）', () {
+      final edit = V4Commands.editUserQueryPayload(5, 'ent-5', '改后的问题');
+      expect(edit['target'], {'rowId': 5, 'entityId': 'ent-5'});
+      expect(edit['newText'], '改后的问题');
+      expect(edit['workspaceMode'], 'rewind');
+
+      final retry = V4Commands.retryTurnPayload(7, 'ent-7');
+      expect(retry['target'], {'rowId': 7, 'entityId': 'ent-7'});
+      expect(retry.containsKey('newText'), isFalse);
+    });
+
     test('未知 kind → unreadable 不崩溃（§20 前向兼容）', () {
       final r = V4Row({
         'rowId': 9, 'turnId': 't', 'kind': 'someFutureKind', 'text': 'x',

@@ -11,27 +11,35 @@
  *   4. 执行模式/配置切换（session/set_mode、session/set_config_option）
  *   5. 额度上报（`agy usage --json` 轮询，best-effort）
  *
- * ── 复测 #17（本轮）变更 ─────────────────────────────────────────────
- * A. **固定 token（项 2）**：token 首次启动生成后持久化到
+ * ── 复测 #17 变更 ─────────────────────────────────────────────
+ * A. 固定 token：token 首次启动生成后持久化到
  *    `%USERPROFILE%\.shorekeeper\agy-connector.json`，此后每次启动复用同一
  *    token——PC 重启后手机凭已存 token 直接重连，无需重输。
  *    `--rotate-token` 吊销重生成；`--token` 显式指定优先并落盘。
- * B. **模型/思考/模式选择（项 3）**：session/new 与 session/load 的响应里的
- *    `modes`（ACP SessionModeState）与 `configOptions`（ACP SessionConfigOption，
- *    category = mode | model | model_config | thought_level）原样转发为
- *    `session_state` 帧；新增 `set_config` 帧（session/set_config_option，
- *    {sessionId, configId, value}，布尔选项带 type:'boolean'）——App 侧
- *    「模型 · 思考 · 模式」sheet 以回帧刷新。session/update 的
- *    current_mode_update / config_option_update / session_info_update /
- *    usage_update 亦转发。
- * C. **文件上传（项 3）**：prompt 帧可带 attachments[{name,mime,b64}]——
- *    图片 → ACP image 内容块；其余 → ACP embedded resource 块（文本内联
- *    text，二进制 blob）——ACP PromptRequest.prompt 本就接受 ContentBlock[]，
- *    资源随消息直达（promptCapabilities 按官方 web 客户端经验默认 image 支持）。
- * D. **会话列表**：session/list 的 SessionInfo 形状（sessionId/cwd/title/
- *    updatedAt ISO8601）逐键解析（旧实现把 ISO 字符串当毫秒数）。
- * E. 多台手机在线时的 approval 应答按「收到该 approval 的同一台」回注，
- *    其余端收 approval_done 收束横幅。
+ * B. 模型/思考/模式选择：session/new 与 session/load 的响应里的
+ *    `modes` 与 `configOptions` 原样转发为 `session_state` 帧；新增 `set_config` 帧。
+ * C. 文件上传：prompt 帧可带 attachments[{name,mime,b64}]。
+ * D. 会话列表：session/list 的 SessionInfo 形状逐键解析。
+ * E. 多台手机在线时的 approval 应答按「收到该 approval 的同一台」回注。
+ *
+ * ── 复测 #18（本轮）变更 ─────────────────────────────────────────────
+ * F. **authenticate（#18 根因）**：ACP 规范要求 initialize 后若
+ *    `authMethods` 非空必须先 `authenticate` 再用会话方法——活体探针实证
+ *    未认证时 session/new|list|authenticate 全部**无限挂起**（Antigravity
+ *    ACP Server 1.6.7）。现 initialize → authenticate（首选 method，30s
+ *    超时）→ 会话方法；失败/超时会话方法直接报精确错误，不再挂 30 分钟。
+ * G. **发送即回显 + 等待态**：prompt 收到即广播 user turn（App 侧立现自己
+ *    的消息——agy 活体回合不回 user_message_chunk）+ `turn_state`
+ *    waiting→streaming→idle 帧驱动「正在回复」指示；本回合内抑制
+ *    user_message_chunk 回声防重复。
+ * H. **无输出看门狗**：prompt 后 90s 无任何 agent 帧 → 系统提示帧
+ *    （已等待时长 + 最可能原因：后端网络不可达/等待审批/需要 agy login）；
+ *    此后每 5 分钟再提示。回合本身不杀（可能仍在算）。
+ * I. **WS 帧解析逐字节修正**：旧实现清整个 buffer，会把「完整帧 + 不完整
+ *    帧尾」里的帧尾丢掉——大附件 prompt 帧跨多个 TCP 段时必损坏。现按
+ *    消费字节数保留余量。
+ * J. spawn 'error' 事件（ENOENT 等）接住 → pending 全部 reject（旧行为：
+ *    spawn 失败后 pending 等到超时才报）。
  *
  * 线协议（与 App 侧 AgyConnectorClient 逐帧对齐）：
  *   ws://<host>:<port>/agy   首帧鉴权
@@ -45,6 +53,7 @@
  *   → {"type":"set_config","sessionId":"…","configId":"…","value":…,"boolean"?}
  *   → {"type":"approval_answer","id":"...","optionId":"..."}
  *   ← {"type":"turn","sessionId":"...","kind":"user|text|thinking|step|system","text":"..."}
+ *   ← {"type":"turn_state","sessionId":"...","state":"waiting|streaming|idle","elapsedMs"?}
  *   ← {"type":"turn_end","sessionId":"...","stopReason"?}
  *   ← {"type":"history_end","sessionId":"..."}
  *   ← {"type":"session_state","sessionId":"…","modes"?:{currentModeId,availableModes},"configOptions"?:[…]}
@@ -55,7 +64,7 @@
  *   ← {"type":"error","code","message"}
  *
  * 启动：
- *   node agy_connector.js                     # 0.0.0.0:9471，固定 token（首启生成后持久化）
+ *   node agy_connector.js                     # 0.0.0.0:9471，固定 token
  *   node agy_connector.js --port 9471 --host 0.0.0.0 --cwd D:\my-project
  *   node agy_connector.js --token 我的口令     # 显式指定（同样落盘）
  *   node agy_connector.js --rotate-token      # 吊销旧 token，重新生成
@@ -65,9 +74,11 @@
  * App 侧（AG Shell → 连接器卡）：URL = ws://<PC 的 Tailscale IP>:9471/agy，
  * token = 首次启动控制台打印（此后不变）；secret 可选与 --secret 相同。
  *
- * Windows 注意：`agy acp` 在 Windows 下的可用性官方未验证（doc 16 §7）；
- * 若 spawn 失败，本连接器会继续运行并在日志中给出精确错误。
- * 审批超时：ACP 侧通常 10 分钟自动 cancelled——本连接器不代答、绝不静默放行。
+ * Windows 注意：`agy acp` 需要能访问 Google 后端（antigravity.google.com /
+ * cloudcode-pa.googleapis.com）。#18 活体探针：无网络时 initialize 正常
+ * （纯本地）但 authenticate/session/* 全部挂起——本连接器会以精确错误
+ * 快速上报，不再让 App 端干等。审批超时：ACP 侧通常 10 分钟自动
+ * cancelled——本连接器不代答、绝不静默放行。
  */
 
 'use strict';
@@ -99,12 +110,11 @@ const AGY = args.agy || 'agy';
 const CWD = args.cwd || process.cwd();
 const SECRET = typeof args.secret === 'string' && args.secret.length > 0 ? args.secret : null;
 
-// ---------- 固定 token（复测 #17 项 2）：持久化 + 复用 ----------
+// ---------- 固定 token：持久化 + 复用 ----------
 const CONFIG_DIR = path.join(os.homedir(), '.shorekeeper');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'agy-connector.json');
 
 function loadOrCreateToken() {
-  // 显式 --token 优先（同时落盘，保持「同一 token 长期有效」语义）
   let persisted = {};
   try {
     persisted = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
@@ -146,7 +156,6 @@ const TOKEN = loadOrCreateToken();
 // ---------- 可选 AES-256-GCM ----------
 let cipherKey = null;
 if (SECRET) {
-  // 密钥 = SHA-256("shorekeeper-agy:" + secret)——App 侧（Dart crypto）同式可导。
   cipherKey = crypto.createHash('sha256').update('shorekeeper-agy:' + SECRET, 'utf8').digest();
 }
 function encryptFrame(obj) {
@@ -170,7 +179,6 @@ function decryptFrame(msg) {
       return null;
     }
   }
-  // 未加密的明文帧：开启 secret 时拒绝明文（防降级）
   if (cipherKey) { log('收到明文帧但已启用加密——忽略'); return null; }
   return j;
 }
@@ -184,16 +192,23 @@ class AcpProcess {
   constructor() {
     this.proc = null;
     this.nextId = 1;
-    this.pending = new Map();      // id → {resolve, reject, timer}
-    this.onUpdate = null;          // (params) => void     session/update 通知
-    this.onPermission = null;      // (id, params) => void session/request_permission 请求
+    this.pending = new Map();
+    this.onUpdate = null;
+    this.onPermission = null;
     this.onExit = null;
+    this.authed = false;        // #18 F：authenticate 完成标记（换代即失效）
+    this.authMethods = null;    // initialize 结果里的 authMethods 缓存
   }
 
   start() {
     if (this.proc) return;
     log(`spawn: ${AGY} acp (cwd=${CWD})`);
-    this.proc = spawn(AGY, ['acp'], { cwd: CWD, stdio: ['pipe', 'pipe', 'pipe'] });
+    // windowsHide: true 防止 Windows 弹出控制台黑窗
+    this.proc = spawn(AGY, ['acp'], {
+      cwd: CWD,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
     let buf = '';
     this.proc.stdout.on('data', (d) => {
       buf += d.toString('utf8');
@@ -209,9 +224,23 @@ class AcpProcess {
       const t = d.toString('utf8').trim();
       if (t) log(`[agy stderr] ${t.slice(0, 300)}`);
     });
+    // #18 J：spawn 本身失败（ENOENT / 权限）走 'error' 而不是 'exit'——
+    // 旧实现只有 exit 处理，spawn 失败后 pending 会干等到超时。
+    this.proc.on('error', (e) => {
+      log(`agy acp spawn 失败：${e.message}`);
+      this.proc = null;
+      for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
+        p.reject(new Error(`agy acp 无法启动：${e.message}`));
+      }
+      this.pending.clear();
+      if (this.onExit) this.onExit();
+    });
     this.proc.on('exit', (code, signal) => {
       log(`agy acp 退出（code=${code} signal=${signal}）——手机侧的 pending 请求将以错误结束`);
       this.proc = null;
+      this.authed = false;
+      this.authMethods = null;
       for (const [, p] of this.pending) {
         clearTimeout(p.timer);
         p.reject(new Error('agy acp 进程已退出'));
@@ -242,14 +271,11 @@ class AcpProcess {
       if (this.onPermission) this.onPermission(msg.id, msg.params || {});
       return;
     }
-    // elicitation/create（表单问答）App 暂无渲染面——以 cancel 回绝（绝不
-    // 编造答案），回合不至于悬挂。
     if (msg.method === 'elicitation/create') {
       log('elicitation/create（表单问答）→ App 暂不支持，已取消');
       this.answer(msg.id, { action: 'cancel' });
       return;
     }
-    // fs/read_text_file 等客户端面请求：记录（可扩展）
     if (msg.method) log(`[agy] ${msg.method}（未处理，已记录）`);
   }
 
@@ -289,9 +315,6 @@ const acp = new AcpProcess();
 acp.onExit = () => { /* 让下一次 request() 重新 spawn */ };
 
 // ---------- ACP ↔ App 帧翻译 ----------
-
-// session/update 的 update 变体 → turn 帧 kind。user_message_chunk（历史重放
-// 里用户自己的消息）也转发——App 端「点开历史会话看到完整内容」靠它。
 function updateKind(u) {
   switch (u.sessionUpdate) {
     case 'user_message_chunk': return 'user';
@@ -299,7 +322,7 @@ function updateKind(u) {
     case 'agent_thought_chunk': return 'thinking';
     case 'tool_call': return 'step';
     case 'tool_call_update': return 'step';
-    default: return null; // plan / usage 等由 sessionStateFrames 另行投影
+    default: return null;
   }
 }
 
@@ -311,14 +334,38 @@ function chunkText(u) {
 }
 
 async function ensureInit() {
-  await acp.request('initialize', {
+  const r = await acp.request('initialize', {
     protocolVersion: 1,
     clientCapabilities: { elicitation: { form: {} } },
   }, 20000);
+  // 记住 Agent 声明的认证方法表（#18 F：authenticate 参数来源）
+  if (r && Array.isArray(r.authMethods)) acp.authMethods = r.authMethods;
+  await ensureAuthed();
 }
 
-// SessionInfo.updatedAt：ISO 8601 字符串或毫秒数（旧实现一律当毫秒——ISO
-// 字符串经 Number() 变 NaN 后时间显示为空）。兼容两者。
+// #18 F：ACP 规范——initialize 返回非空 authMethods 时，客户端必须先
+// authenticate 才能用会话方法。活体实证（Antigravity ACP Server 1.6.7）：
+// 未认证时 authenticate/session/new/session/list 全部**无限挂起**（后端
+// 不可达时也一样挂）。这里 30s 快超时，失败抛精确错误；下次调用再重试
+// （网络恢复后自愈）。
+async function ensureAuthed() {
+  if (acp.authed) return;
+  const list = (acp.authMethods && acp.authMethods.length > 0)
+    ? acp.authMethods
+    : [{ id: 'oauth-personal' }];
+  try {
+    await acp.request('authenticate', { methodId: list[0].id }, 30000);
+    acp.authed = true;
+    log(`authenticate 成功（${list[0].id}）`);
+  } catch (e) {
+    acp.authed = false;
+    const msg = `authenticate 失败：${e.message}（最可能：本机当前访问不了 ` +
+      `Google 后端——检查代理/网络；或需在 PC 上先「agy login」）`;
+    log(msg);
+    throw new Error(msg);
+  }
+}
+
 function updatedAtMs(v) {
   if (v == null) return null;
   if (typeof v === 'number' && Number.isFinite(v)) return v;
@@ -329,7 +376,6 @@ function updatedAtMs(v) {
   return Number.isNaN(t) ? null : t;
 }
 
-// session/list → App sessions items（ACP SessionInfo：sessionId/cwd/title/updatedAt）
 function normalizeSessions(r) {
   const list = Array.isArray(r) ? r : (r && (r.sessions || r.items)) || [];
   return list.map((s) => ({
@@ -340,7 +386,6 @@ function normalizeSessions(r) {
   })).filter((s) => s.id);
 }
 
-// session/new | session/load 响应 → 会话态帧（modes + configOptions 原样转发）
 function sessionStatePayload(sid, r) {
   const payload = { type: 'session_state', sessionId: sid };
   if (r && r.modes) {
@@ -355,24 +400,33 @@ function sessionStatePayload(sid, r) {
   return payload;
 }
 
-/** 短命 agy acp 进程拉列表（doc 14 §4：长命进程的 session/list 会过期） */
+/** 短命 agy acp 进程拉列表 */
 async function listViaShortLived() {
   const one = new AcpProcess();
   try {
     one.start();
-    await one.request('initialize', {
+    const r = await one.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: { elicitation: { form: {} } },
     }, 20000);
-    const r = await one.request('session/list', {}, 20000);
-    return normalizeSessions(r);
+    if (Array.isArray(r && r.authMethods)) one.authMethods = r.authMethods;
+    // #18 F：短命进程同样必须 authenticate（未认证 session/list 挂起）
+    one.authed = false;
+    const list = (one.authMethods && one.authMethods.length > 0)
+        ? one.authMethods : [{ id: 'oauth-personal' }];
+    await one.request('authenticate', { methodId: list[0].id }, 30000);
+    one.authed = true;
+    const items = await one.request('session/list', {}, 20000);
+    return normalizeSessions(items);
   } finally {
     one.dispose();
   }
 }
 
+// 主进程 session/list 返回空后，短命进程兜底加 10 秒节流，避免频繁 spawn
+let lastShortLivedAt = 0;
+
 async function acpListSessions() {
-  // 一级：主进程 session/list（最便宜）
   try {
     await ensureInit();
     const r = await acp.request('session/list', {}, 15000);
@@ -380,25 +434,34 @@ async function acpListSessions() {
     if (items.length > 0) return items;
     log('session/list 返回空——尝试短命进程刷新');
   } catch (e) {
-    log(`主进程 session/list 不可用（${e.message}）——尝试短命进程`);
-  }
-  // 二级：短命 agy acp 进程（列表新鲜度兜底）
-  try {
-    const items = await listViaShortLived();
-    if (items.length > 0) {
-      log(`短命进程 session/list 成功：${items.length} 条`);
-      return items;
+    log(`主进程 session/list 不可用（${e.message}）`);
+    // #18：认证/后端不可达时短命进程也会以同样方式失败（都要 authenticate），
+    // 直接退本地目录扫描，不再多烧一轮超时。
+    if (String(e.message).includes('authenticate')) {
+      log('（authenticate 失败——跳过短命进程，退本地目录扫描）');
+      return scanLocalSessions();
     }
-  } catch (e) {
-    log(`短命进程 session/list 也不可用（${e.message}）`);
+    log('——尝试短命进程');
   }
-  // 三级：本地会话目录扫描（best-effort，doc 14 §4）
+  // 节流：10 秒内不重复起短命进程
+  const now = Date.now();
+  if (now - lastShortLivedAt > 10000) {
+    lastShortLivedAt = now;
+    try {
+      const items = await listViaShortLived();
+      if (items.length > 0) {
+        log(`短命进程 session/list 成功：${items.length} 条`);
+        return items;
+      }
+    } catch (e) {
+      log(`短命进程 session/list 也不可用（${e.message}）`);
+    }
+  }
   log('退回本地目录扫描');
   return scanLocalSessions();
 }
 
 function scanLocalSessions() {
-  // Antigravity CLI 会话原生持久化：~/.gemini/antigravity-cli/（doc 14 §4）
   const base = path.join(os.homedir(), '.gemini', 'antigravity-cli');
   const out = [];
   try {
@@ -420,8 +483,6 @@ function scanLocalSessions() {
   return out.slice(0, 50);
 }
 
-// prompt 附件 → ACP ContentBlock[]（图片 image 块；其余 embedded resource 块：
-// 文本内联 text，二进制 blob）。文件本身随消息直达，无需 PC 侧先存在。
 function attachmentBlocks(attachments) {
   const blocks = [];
   for (const a of attachments || []) {
@@ -448,8 +509,7 @@ function attachmentBlocks(attachments) {
   return blocks;
 }
 
-// ---------- WebSocket 服务器（RFC6455 最小实现：文本帧 + close/ping/pong） ----------
-
+// ---------- WebSocket 服务器 ----------
 function guidAccept(key) {
   return crypto.createHash('sha1')
     .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
@@ -472,7 +532,8 @@ function encodeTextFrame(str) {
   return Buffer.concat([header, payload]);
 }
 
-/** 解析客户端帧（含 mask 解包；返回 {opcode, payload} 列表） */
+/** 解析客户端帧（含 mask 解包；返回 {frames, consumed}——consumed =
+ *  完整帧占用的字节数，剩余是不完整帧尾必须保留，#18 I）。 */
 function decodeFrames(buf) {
   const frames = [];
   let off = 0;
@@ -481,21 +542,22 @@ function decodeFrames(buf) {
     const opcode = b0 & 0x0f;
     const masked = (b1 & 0x80) !== 0;
     let len = b1 & 0x7f;
-    off += 2;
-    if (len === 126) { if (off + 2 > buf.length) break; len = buf.readUInt16BE(off); off += 2; }
-    else if (len === 127) { if (off + 8 > buf.length) break; len = Number(buf.readBigUInt64BE(off)); off += 8; }
+    let head = 2;
+    if (len === 126) { if (off + 4 > buf.length) break; len = buf.readUInt16BE(off + 2); head = 4; }
+    else if (len === 127) { if (off + 10 > buf.length) break; len = Number(buf.readBigUInt64BE(off + 2)); head = 10; }
     let mask = null;
-    if (masked) { if (off + 4 > buf.length) break; mask = buf.slice(off, off + 4); off += 4; }
-    if (off + len > buf.length) break;
-    let payload = buf.slice(off, off + len);
-    off += len;
+    if (masked) { if (off + head + 4 > buf.length) break; mask = buf.slice(off + head, off + head + 4); }
+    const total = head + (masked ? 4 : 0) + len;
+    if (off + total > buf.length) break;
+    let payload = buf.slice(off + head + (masked ? 4 : 0), off + total);
+    off += total;
     if (masked && mask) {
       payload = Buffer.from(payload);
       for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
     }
     frames.push({ opcode, payload });
   }
-  return frames;
+  return { frames, consumed: off };
 }
 
 const server = http.createServer((req, res) => {
@@ -503,8 +565,11 @@ const server = http.createServer((req, res) => {
   res.writeHead(404); res.end();
 });
 
-/** 已鉴权的 App 连接（同一时刻可多台手机）。 */
 const clients = new Set();
+
+// #18 G：prompt 回声抑制——sessionId → 该会话是否有本连接器回显的回合
+// 在途（true 期间，活体 user_message_chunk 一律丢弃防重复）。
+const echoState = new Map();
 
 function sendTo(client, obj) {
   try { client.socket.send(JSON.stringify(encryptFrame(obj))); } catch (_) {}
@@ -531,24 +596,27 @@ server.on('upgrade', (req, socket) => {
     authed: false,
     send: null,
     buffer: Buffer.alloc(0),
-    approvals: new Map(), // approvalId → {acpRequestId, options}
+    approvals: new Map(),
   };
   client.socket.send = (str) => { try { socket.write(encodeTextFrame(str)); } catch (_) {} };
 
   socket.on('data', (d) => {
     client.buffer = Buffer.concat([client.buffer, d]);
-    const frames = decodeFrames(client.buffer);
+    // #18 I：只消费完整帧占用的字节——不完整帧尾保留等下一段
+    //（旧实现清整个 buffer，大附件 prompt 帧跨 TCP 段时必丢帧）。
+    const { frames, consumed } = decodeFrames(client.buffer);
     if (frames.length === 0) return;
-    // 近似清空已消费字节（最小实现：整段消费）
-    client.buffer = Buffer.alloc(0);
+    client.buffer = consumed >= client.buffer.length
+        ? Buffer.alloc(0)
+        : client.buffer.slice(consumed);
     for (const f of frames) {
-      if (f.opcode === 0x8) { // close
+      if (f.opcode === 0x8) {
         try { socket.end(Buffer.from([0x88, 0x00])); } catch (_) {}
         clients.delete(client);
         return;
       }
-      if (f.opcode === 0x9) { try { socket.write(Buffer.from([0x8a, 0x00])); } catch (_) {} continue; } // ping→pong
-      if (f.opcode !== 0x1) continue; // 只处理文本帧
+      if (f.opcode === 0x9) { try { socket.write(Buffer.from([0x8a, 0x00])); } catch (_) {} continue; }
+      if (f.opcode !== 0x1) continue;
       const msg = decryptFrame(f.payload.toString('utf8'));
       if (!msg || typeof msg !== 'object') continue;
       handleAppFrame(client, msg).catch((e) => log(`帧处理错误：${e.message}`));
@@ -560,7 +628,6 @@ server.on('upgrade', (req, socket) => {
 });
 
 async function handleAppFrame(client, msg) {
-  // —— 鉴权（首帧必须 auth）——timingSafeEqual 需等长预判（#16 真 bug 教训）。
   const safeEqual = (a, b) =>
     a.length === b.length && crypto.timingSafeEqual(a, b);
   if (!client.authed) {
@@ -585,8 +652,6 @@ async function handleAppFrame(client, msg) {
       break;
     }
     case 'new': {
-      // 新会话（session/new）——App「新会话」按钮的后端；响应里的
-      // modes/configOptions 同帧下发（项 3：模型/思考/模式选择数据源）。
       try {
         await ensureInit();
         const r = await acp.request('session/new', { cwd: CWD, mcpServers: [] }, 60000);
@@ -604,10 +669,8 @@ async function handleAppFrame(client, msg) {
       const sid = String(msg.sessionId || '');
       try {
         await ensureInit();
-        // ACP session/load：重放历史经 session/update 通知（先于本响应到达）
         const r = await acp.request('session/load', { sessionId: sid, cwd: CWD, mcpServers: [] }, 60000);
         sendTo(client, sessionStatePayload(sid, r));
-        // 收束帧——App 端据此停止「重放中」指示
         sendTo(client, { type: 'history_end', sessionId: sid });
         log(`会话已加载（重放完成）：${sid}`);
       } catch (e) {
@@ -621,16 +684,54 @@ async function handleAppFrame(client, msg) {
       const text = String(msg.text || '');
       const blocks = [{ type: 'text', text }, ...attachmentBlocks(msg.attachments)];
       if (!text && blocks.length <= 1) return;
+      // #18 G：发送即回显——agy 活体回合不回 user_message_chunk，App 侧
+      // 「看不到自己发的消息、要切走再切回来」的直接根因。广播 user 帧
+      // 让所有在线端立现；同回合内抑制真实 user_message_chunk 回声。
+      const startedAt = Date.now();
+      echoState.set(sid, true);
+      sendTo(client, { type: 'turn', sessionId: sid, kind: 'user', text });
+      broadcast({ type: 'turn_state', sessionId: sid, state: 'waiting' });
+      // #18 H：无输出看门狗——90s 无任何 agent 帧给第一份诊断，此后每
+      // 5 分钟再提示；回合不杀（审批等待/长任务都是合法长静默）。
+      let watchdog = null;
+      const armWatchdog = () => {
+        watchdog = setTimeout(() => {
+          const s = Math.round((Date.now() - startedAt) / 1000);
+          broadcast({ type: 'turn', sessionId: sid, kind: 'system',
+            text: `（已等待 ${s} 秒无回复——agent 无输出。常见原因：① 本机访问不了 ` +
+              `Google 后端（检查代理/网络）② 正在等待工具审批（应有审批卡）③ ` +
+              `agy 未登录。可点打断后重试）` });
+          armWatchdog();
+        }, 5 * 60 * 1000);
+      };
+      watchdog = setTimeout(() => {
+        const s = Math.round((Date.now() - startedAt) / 1000);
+        broadcast({ type: 'turn', sessionId: sid, kind: 'system',
+          text: `（已等待 ${s} 秒无回复——若持续无响应，多为后端网络不可达或等待审批）` });
+        armWatchdog();
+      }, 90 * 1000);
       try {
         await ensureInit();
-        // session/prompt 响应返回 stopReason；流式过程经 session/update 通知
         const result = await acp.request('session/prompt', {
           sessionId: sid,
           prompt: blocks,
-        }, 30 * 60 * 1000); // 长回合：30 分钟上限（审批等待也含在内）
-        sendTo(client, { type: 'turn_end', sessionId: sid, stopReason: result && result.stopReason });
+        }, 30 * 60 * 1000);
+        clearTimeout(watchdog);
+        echoState.set(sid, false);
+        broadcast({ type: 'turn_state', sessionId: sid, state: 'idle' });
+        const stop = result && result.stopReason;
+        // stopReason 非 end_turn（refusal/error/cancelled 等）时如实透出，
+        // 不再「静默 turn_end」让用户以为发丢了。
+        if (stop && stop !== 'end_turn') {
+          broadcast({ type: 'turn', sessionId: sid, kind: 'system',
+            text: `（回合结束：${stop}——未产生完整回复）` });
+        }
+        sendTo(client, { type: 'turn_end', sessionId: sid, stopReason: stop });
       } catch (e) {
-        sendTo(client, { type: 'turn', sessionId: sid, kind: 'system', text: `（发送失败：${e.message}）` });
+        clearTimeout(watchdog);
+        echoState.set(sid, false);
+        broadcast({ type: 'turn_state', sessionId: sid, state: 'idle' });
+        broadcast({ type: 'turn', sessionId: sid, kind: 'system', text: `（发送失败：${e.message}）` });
         sendTo(client, { type: 'turn_end', sessionId: sid });
       }
       break;
@@ -652,8 +753,6 @@ async function handleAppFrame(client, msg) {
       break;
     }
     case 'set_config': {
-      // 项 3：session/set_config_option——category= model|model_config|
-      // thought_level|mode 的标准选项（布尔选项需带 type:'boolean'）。
       const sid = String(msg.sessionId || '');
       try {
         await ensureInit();
@@ -672,16 +771,12 @@ async function handleAppFrame(client, msg) {
       const rec = client.approvals.get(String(msg.id || ''));
       if (!rec) { log(`approval_answer：未知审批 id=${msg.id}`); return; }
       client.approvals.delete(String(msg.id || ''));
-      // ACP 应答：{outcome:{outcome, optionId?}}；outcome 词表按所选选项的
-      // kind 映射（allow_once/allow_always/reject_once/reject_always），
-      // 选项没给 kind 时按 id 语义推断。
       const opt = (rec.options || []).find((o) => o.optionId === msg.optionId) || {};
       let outcome = msg.optionId;
       if (opt.kind) outcome = opt.kind;
       else if (/allow|accept|yes/i.test(String(msg.optionId))) outcome = 'allow_once';
       else if (/deny|reject|decline|no/i.test(String(msg.optionId))) outcome = 'reject_once';
       acp.answer(rec.acpRequestId, { outcome: { outcome, optionId: msg.optionId } });
-      // 收束所有在线端的审批横幅（应答方已本地收束）。
       broadcast({ type: 'approval_done', id: msg.id });
       log(`审批已应答：${msg.optionId} → ${outcome}`);
       break;
@@ -691,14 +786,21 @@ async function handleAppFrame(client, msg) {
   }
 }
 
-// —— ACP → App：流式更新 ——
 acp.onUpdate = (params) => {
   const u = params.update || params;
   const sid = params.sessionId || u.sessionId || '';
   const kind = updateKind(u);
   if (kind) {
+    // #18 G：本连接器已回显的回合在途时，丢弃 agent 的 user_message_chunk
+    // 回声（历史重放路径不受影响——重放不经 prompt）。
+    if (kind === 'user' && echoState.get(sid) === true) return;
     const text = chunkText(u);
     if (text || kind === 'step') {
+      if (kind !== 'user') {
+        // 第一帧 agent 侧输出 → waiting 升级为 streaming（App 的「正在回复」
+        // 指示转成流式呼吸光标）
+        broadcast({ type: 'turn_state', sessionId: sid, state: 'streaming' });
+      }
       broadcast({
         type: 'turn',
         sessionId: sid,
@@ -708,7 +810,6 @@ acp.onUpdate = (params) => {
       return;
     }
   }
-  // 项 3：模式/配置/标题/用量的会话级更新 → 投影帧
   if (u.sessionUpdate === 'current_mode_update') {
     broadcast({ type: 'session_state', sessionId: sid, modes: { currentModeId: u.currentModeId ?? '', availableModes: [] } });
   } else if (u.sessionUpdate === 'config_option_update') {
@@ -725,7 +826,6 @@ acp.onUpdate = (params) => {
   }
 };
 
-// —— ACP → App：审批转发（绝不代答，10 分钟 ACP 侧自动取消）——
 let approvalSeq = 0;
 acp.onPermission = (acpRequestId, params) => {
   const sid = params.sessionId || '';
@@ -750,10 +850,10 @@ acp.onPermission = (acpRequestId, params) => {
   log(`审批转发：${(params.toolCall && params.toolCall.title) || '操作'}（${options.length} 个选项）`);
 };
 
-// ---------- 额度轮询（agy usage --json，best-effort，5 分钟） ----------
 function pollUsage() {
-  execFile(AGY, ['usage', '--json'], { timeout: 15000 }, (err, stdout) => {
-    if (err || !stdout) return; // 静默：额度是可选上报
+  // windowsHide: true 防止轮询时闪黑窗
+  execFile(AGY, ['usage', '--json'], { timeout: 15000, windowsHide: true }, (err, stdout) => {
+    if (err || !stdout) return;
     try {
       const j = JSON.parse(stdout);
       const pct = (x) => (typeof x === 'number' ? Math.round(x) : null);
@@ -767,9 +867,8 @@ function pollUsage() {
 }
 setInterval(pollUsage, 5 * 60 * 1000);
 
-// ---------- 启动 ----------
 server.listen(PORT, HOST, () => {
-  log('守岸人 AG 连接器已启动（docs/phase0/14 §6 协议 / 复测 #15 项 6 / #17 演进）');
+  log('守岸人 AG 连接器已启动');
   log(`  WS 入口   ws://<本机IP>:${PORT}/agy   （监听 ${HOST}:${PORT}）`);
   log(`  token     ${TOKEN}   （固定 token，持久化于 ${CONFIG_FILE}；--rotate-token 可吊销）`);
   if (SECRET) log('  加密      AES-256-GCM 已启用（App 侧填同一个 secret）');

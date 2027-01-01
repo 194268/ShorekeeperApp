@@ -117,8 +117,14 @@ class SkVoice {
   /// 设备语音 locale 缓存（zh_CN 支持时优先；否则跟随系统）。
   static Future<String?>? _localeResolve;
 
-  /// 录音器工厂（测试注入；默认 record 插件实现）。
+  /// 录音器工厂（测试注入）。
+  ///
+  /// #18 项 1 根因修复：上一轮实现了 [SkWavRecorderImpl] 却**从未接线**——
+  /// 生产环境 factory 恒为 null，真机无识别引擎时永远弹「语音后备不可用
+  /// （本机录音组件缺失）」。现取值处默认回落到插件实现。
   static SkWavRecorder Function()? recorderFactory;
+  static SkWavRecorder Function() get effectiveRecorderFactory =>
+      recorderFactory ?? SkWavRecorderImpl.new;
 
   /// DSH 引擎听写后备：WAV → 文本（AppController 装配 = dsh.speechDictate）。
   static Future<String> Function(Uint8List wav)? remoteStt;
@@ -301,12 +307,7 @@ class SkVoice {
     TextEditingController target,
     void Function(String, {bool error, bool openSettings}) report,
   ) async {
-    final factory = recorderFactory;
-    if (factory == null) {
-      report('语音后备不可用（本机录音组件缺失）');
-      return false;
-    }
-    final rec = factory();
+    final rec = effectiveRecorderFactory();
     if (!await rec.ensurePermission()) {
       report(_permissionDeniedText(), openSettings: true);
       return false;
@@ -359,8 +360,16 @@ class SkVoice {
         ..text = text
         ..selection = TextSelection.collapsed(offset: text.length);
     } catch (e) {
-      report('PC 引擎识别失败：$e');
+      report('PC 引擎识别失败：${_readableSttError(e)}');
     }
+  }
+
+  /// #18 项 1：dsh_client 抛的是 DshRpcException——剥掉类名前缀只留人话
+  /// （例：「PC 引擎没有语音识别面（speech/catalog 404）——安装…」）。
+  static String _readableSttError(Object e) {
+    final s = e.toString();
+    final m = RegExp(r'DshRpcException\([^)]*\):\s*(.+)$').firstMatch(s);
+    return m?.group(1) ?? s;
   }
 
   /// 从失败提示一键跳系统设置的应用详情页（权限页入口）。

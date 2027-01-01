@@ -519,14 +519,45 @@ class _ZcodeSidebarState extends State<_ZcodeSidebar> {
                             Expanded(
                               child: AnimatedBuilder(
                                 animation: zc,
-                                builder: (context, _) => Text(
-                                  zc.activeWorkspace?['label']?.toString() ??
-                                      '选择工作区',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                      color: Tech.inkDim, fontSize: 12),
-                                ),
+                                builder: (context, _) {
+                                  final ws = zc.activeWorkspace;
+                                  final draft = ws != null &&
+                                      ZcodeAdapter.isDraftWorkspace(ws);
+                                  return Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          ws?['label']?.toString() ??
+                                              '选择工作区',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                              color: Tech.inkDim, fontSize: 12),
+                                        ),
+                                      ),
+                                      // #18 项 4：草稿工作区明示——旧行为是
+                                      // 跟着桌面 active 静默进入 draft 工作区
+                                      if (draft) ...[
+                                        const SizedBox(width: 5),
+                                        Container(
+                                          padding: const EdgeInsets
+                                              .symmetric(
+                                              horizontal: 5, vertical: 1),
+                                          decoration: BoxDecoration(
+                                            color: Tech.warn
+                                                .withValues(alpha: 0.18),
+                                            borderRadius:
+                                                BorderRadius.circular(5),
+                                          ),
+                                          child: const Text('草稿',
+                                              style: TextStyle(
+                                                  color: Tech.warn,
+                                                  fontSize: 9.5)),
+                                        ),
+                                      ],
+                                    ],
+                                  );
+                                },
                               ),
                             ),
                             const Icon(Icons.expand_more_rounded,
@@ -1893,6 +1924,33 @@ class _V4ChatViewState extends State<_V4ChatView> {
                 Navigator.pop(ctx);
                 _quoteMessage(r);
               }),
+              // #18 项 5：编辑后重发（V4 editUserQuery——桌面回退到该消息
+              // 之前按新文本重跑；blocked 时 reasonCode 透传成 toast）
+              if (r.kind == V4RowKind.userInput && r.entityId != null)
+                _menuTile(
+                  ctx,
+                  Icons.edit_rounded,
+                  r.canEdit == false ? '编辑后重发（桌面标记不可编辑）' : '编辑后重发',
+                  r.canEdit == false
+                      ? () {}
+                      : () {
+                          Navigator.pop(ctx);
+                          _editAndResend(r);
+                        },
+                ),
+              // #18 项 5：重新回答（V4 retryTurn——对最后一条回复重新生成）
+              if (r.kind == V4RowKind.assistantText && r.entityId != null)
+                _menuTile(
+                  ctx,
+                  Icons.refresh_rounded,
+                  r.canRetry == false ? '重新回答（桌面标记不可重试）' : '重新回答',
+                  r.canRetry == false
+                      ? () {}
+                      : () {
+                          Navigator.pop(ctx);
+                          _retryTurn(r);
+                        },
+                ),
             ],
           ),
         ),
@@ -1908,6 +1966,66 @@ class _V4ChatViewState extends State<_V4ChatView> {
       onTap: onTap,
     );
   }
+
+  /// #18 项 5：编辑后重发——弹编辑框（预填原文）→ editUserQuery（桌面
+  /// 回退重跑；会话流经订阅 delta 自动呈现回退后的新回合）。
+  Future<void> _editAndResend(V4Row r) async {
+    final original = r.inputText?.isNotEmpty == true ? r.inputText! : r.text;
+    final ctrl = TextEditingController(text: original);
+    final edited = await showDialog<String>(
+      context: context,
+      builder: (dctx) => AlertDialog(
+        backgroundColor: const Color(0xF60D0E10),
+        title: const Text('编辑后重发',
+            style: TextStyle(color: Tech.ink, fontSize: 15)),
+        content: TextField(
+          controller: ctrl,
+          maxLines: 6,
+          minLines: 2,
+          autofocus: true,
+          style: const TextStyle(color: Tech.ink, fontSize: 13.5),
+          decoration: const InputDecoration(
+            hintText: '修改这条消息后重新发送',
+            hintStyle: TextStyle(color: Tech.inkFaint, fontSize: 12),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dctx),
+            child: const Text('取消', style: TextStyle(color: Tech.inkDim)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dctx, ctrl.text),
+            child: Text('重发',
+                style: TextStyle(color: PlatformSkin.zcode.accent)),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (edited == null) return;
+    final t = edited.trim();
+    if (t.isEmpty || t == original.trim()) return;
+    try {
+      await zc.editUserQuery(_sessionIdOf, r.rowId, r.entityId!, t);
+      widget.onToast('已编辑重发——桌面正在回退重跑');
+    } catch (e) {
+      widget.onToast('编辑重发失败：$e');
+    }
+  }
+
+  /// #18 项 5：重新回答——retryTurn（桌面回退到该回合之前重新生成）。
+  Future<void> _retryTurn(V4Row r) async {
+    try {
+      await zc.retryTurn(_sessionIdOf, r.rowId, r.entityId!);
+      widget.onToast('正在重新回答');
+    } catch (e) {
+      widget.onToast('重新回答失败：$e');
+    }
+  }
+
+  /// 当前行所属会话 id（_V4ChatView 渲染的就是它自己的 sessionId）。
+  String get _sessionIdOf => widget.sessionId;
 
   Widget _interaction(BuildContext context, V4Interaction i) {
     const skin = PlatformSkin.zcode;
@@ -2830,6 +2948,8 @@ class _WorkspaceBranchSheetState extends State<_WorkspaceBranchSheet> {
             shrinkWrap: true,
             children: [
               // 工作区（全同步的入口：桌面会话按工作区隔离，切换 = 换桥重列）
+              // #18 项 4：用户在这里的显式选择会按设备持久化——重连后仍回这里，
+              // 不再跟随桌面 active（桌面常停在 draft 草稿工作区）。
               for (final w in zc.workspaces)
                 ListTile(
                   dense: true,
@@ -2839,15 +2959,33 @@ class _WorkspaceBranchSheetState extends State<_WorkspaceBranchSheet> {
                       color: zcodeWorkspaceKey(w) == activeKey
                           ? const Color(0xFF38BDF8)
                           : Tech.inkDim),
-                  title: Text(
-                      (w['label']?.toString() ?? zcodeWorkspaceKey(w)),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          color: zcodeWorkspaceKey(w) == activeKey
-                              ? const Color(0xFF38BDF8)
-                              : Tech.inkDim,
-                          fontSize: 12.5)),
+                  title: Row(children: [
+                    Flexible(
+                      child: Text(
+                          (w['label']?.toString() ?? zcodeWorkspaceKey(w)),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              color: zcodeWorkspaceKey(w) == activeKey
+                                  ? const Color(0xFF38BDF8)
+                                  : Tech.inkDim,
+                              fontSize: 12.5)),
+                    ),
+                    if (ZcodeAdapter.isDraftWorkspace(w)) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: Tech.warn.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                        child: const Text('草稿',
+                            style:
+                                TextStyle(color: Tech.warn, fontSize: 9.5)),
+                      ),
+                    ],
+                  ]),
                   subtitle: Text(zcodeWorkspaceKey(w),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,

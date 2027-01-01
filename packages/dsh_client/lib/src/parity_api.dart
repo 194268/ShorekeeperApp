@@ -639,7 +639,22 @@ extension DshParityApi on DshClient {
   }) async {
     Future<void> wait(Duration d) =>
         delay != null ? delay(d) : Future<void>.delayed(d);
-    final catalog = DshSpeechCatalog.fromMap(await speechCatalog());
+    final DshSpeechCatalog catalog;
+    try {
+      catalog = DshSpeechCatalog.fromMap(await speechCatalog());
+    } on DshRpcException catch (e) {
+      // #18 项 1：引擎未装语音插件时网关 404「not found」（活体实证：
+      // voice-input bundle enabled=false installed=false → speech/* 不挂载）。
+      // 报精确原因而不是笼统「transport failure」。
+      if (e.code == 'transport' && e.message.contains('404')) {
+        throw DshRpcException(
+            'PC 引擎没有语音识别面（speech/catalog 404）——在引擎插件页安装'
+            '「语音输入」实验包（dsh-experimental-voice-input-bundle）后重试；'
+            '装好后首次使用会自动下载识别模型',
+            code: 'speech_face_missing');
+      }
+      rethrow;
+    }
     final providerId = catalog.selectionProviderId ??
         (catalog.providers.isEmpty ? null : catalog.providers.first.id);
     if (providerId == null || providerId.isEmpty) {

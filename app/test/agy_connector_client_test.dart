@@ -382,4 +382,77 @@ void main() {
     expect(client.contextTokens!.size, 100000);
     expect(client.usage!.fiveHourPct, 12);
   });
+
+  test('#18: 发送即等待态——prompt 置 awaiting；user 回显不清除；agent 帧/turn_end 清除', () async {
+    Map<String, dynamic>? lastPrompt;
+    onFrame = (ws, m) {
+      if (m['type'] == 'prompt') lastPrompt = m;
+    };
+    await client.connect(url(), 'good');
+    await pumpUntil(() => client.connected);
+
+    client.openSession('s1');
+    client.sendPrompt('s1', '测试消息');
+    expect(client.isAwaitingReply('s1'), isTrue, reason: '发送后立即进入等待态');
+    await pumpUntil(() => lastPrompt != null, reason: 'prompt 帧应到达连接器');
+    expect(lastPrompt?['text'], '测试消息');
+
+    // 连接器回显 user turn（#18 项 2）——不应清除等待态（agent 尚无输出）
+    serverSide!.add(jsonEncode(
+        {'type': 'turn', 'sessionId': 's1', 'kind': 'user', 'text': '测试消息'}));
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(client.isAwaitingReply('s1'), isTrue,
+        reason: '回显只是自己发的消息，agent 还没说话');
+    // 回显确实进了转录（App 立现自己发的消息）
+    expect(
+        client.transcriptOf('s1').any((t) => t.kind == 'user' && t.text == '测试消息'),
+        isTrue);
+
+    // agent 第一帧 → 清除等待态（转 streaming 指示）
+    serverSide!.add(jsonEncode(
+        {'type': 'turn', 'sessionId': 's1', 'kind': 'text', 'text': '回'}));
+    await pumpUntil(() => !client.isAwaitingReply('s1'),
+        reason: 'agent 首帧应清除等待态');
+
+    // turn_end → 重新置 awaiting 的会话也能被收束
+    client.sendPrompt('s1', '第二条');
+    expect(client.isAwaitingReply('s1'), isTrue);
+    serverSide!.add(jsonEncode({'type': 'turn_end', 'sessionId': 's1'}));
+    await pumpUntil(() => !client.isAwaitingReply('s1'),
+        reason: 'turn_end 收束等待态');
+  });
+
+  test('#18: turn_state 帧驱动等待态；error 帧落系统 turn 并收束', () async {
+    onFrame = (ws, m) {};
+    await client.connect(url(), 'good');
+    await pumpUntil(() => client.connected);
+
+    serverSide!.add(jsonEncode({
+      'type': 'turn_state',
+      'sessionId': 's2',
+      'state': 'waiting',
+    }));
+    await pumpUntil(() => client.isAwaitingReply('s2'),
+        reason: '连接器 waiting 帧 → 等待态（多端同步）');
+    expect(client.awaitingSince('s2'), isNotNull);
+
+    serverSide!.add(jsonEncode({
+      'type': 'turn_state',
+      'sessionId': 's2',
+      'state': 'streaming',
+    }));
+    await pumpUntil(() => !client.isAwaitingReply('s2'));
+
+    // error 帧 → activeSession 为空时不落转录，但仍不崩
+    client.activeSessionId = 's2';
+    serverSide!.add(jsonEncode({
+      'type': 'error',
+      'code': 'session_new_failed',
+      'message': '具体错误原因',
+    }));
+    await pumpUntil(() =>
+        client.transcriptOf('s2').any((t) => t.kind == 'system'),
+        reason: 'error 帧落进转录（明确显示错误原因）');
+    expect(client.error, contains('session_new_failed'));
+  });
 }

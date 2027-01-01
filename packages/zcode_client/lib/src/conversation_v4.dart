@@ -303,6 +303,30 @@ class V4Commands {
   static const compact = 'compact';
   static const deleteSession = 'deleteSession';
 
+  // #18 项 5（§9.3 zc schema）：编辑用户消息后重发 / 对某回合重新回复。
+  // target = {rowId, entityId} strict；editUserQuery 的结果 disposition
+  // ∈ rewind|fork|blocked（§9.4）。
+  static const editUserQuery = 'editUserQuery';
+  static const retryTurn = 'retryTurn';
+
+  static Map<String, dynamic> editUserQueryPayload(
+    int rowId,
+    String entityId,
+    String newText,
+  ) =>
+      {
+        'target': {'rowId': rowId, 'entityId': entityId},
+        'newText': newText,
+        // 编辑重发的桌面语义 = 回退到该消息之前重发（#18 取桌面默认档；
+        // preserve = 只替换文本不回退，不是「重新回复」语义）。
+        'workspaceMode': 'rewind',
+      };
+
+  static Map<String, dynamic> retryTurnPayload(int rowId, String entityId) =>
+      {
+        'target': {'rowId': rowId, 'entityId': entityId},
+      };
+
   static Map<String, dynamic> createSessionPayload({
     required String workspaceId,
     String? text,
@@ -677,6 +701,7 @@ class V4Row {
   V4Row(this.raw)
       : rowId = _intOf(raw['rowId']) ?? 0,
         turnId = raw['turnId']?.toString() ?? '',
+        entityId = raw['entityId']?.toString(),
         kind = _rowKindOf(raw['kind']?.toString()),
         sourceKind = raw['kind']?.toString() ?? '',
         text = raw['text']?.toString() ?? '',
@@ -687,11 +712,24 @@ class V4Row {
         outputText = _outputTextOf(raw['output']),
         summaryText = raw['summaryText']?.toString(),
         childSessionId = raw['childSessionId']?.toString(),
+        canEdit = _actionFlag(raw, 'canEdit'),
+        canRetry = _actionFlag(raw, 'canRetry'),
+        canFork = _actionFlag(raw, 'canFork'),
         visible = raw['visibility'] == null || raw['visibility'] == 'visible';
 
   final Map<String, dynamic> raw;
   final int rowId;
   final String turnId;
+
+  /// 行级操作定位键（#18 项 5：editUserQuery / retryTurn 的 target =
+  /// {rowId, entityId} strict——entityId 由桌面在行上随发）。
+  final String? entityId;
+
+  /// 行级操作可用性（基座 ft.actions：canEdit / canRetry / canFork；
+  /// 桌面未声明时为 null = 未知，UI 按「可尝试」处理，失败透传原因）。
+  final bool? canEdit;
+  final bool? canRetry;
+  final bool? canFork;
   final V4RowKind kind;
   final String sourceKind;
   final String text;
@@ -714,6 +752,13 @@ class V4Row {
   }
 
   static int? _intOf(Object? v) => v is int ? v : (v is num ? v.toInt() : null);
+
+  /// actions.{flag}：true 为显式允许；缺字段/对象缺失 = null（未知）。
+  static bool? _actionFlag(Map<String, dynamic> raw, String flag) {
+    final a = raw['actions'];
+    if (a is Map && a[flag] != null) return a[flag] == true;
+    return null;
+  }
 }
 
 /// snapshot 结构化投影（只取移动端渲染所需；raw 保留全量）。

@@ -685,3 +685,94 @@ agy_connector_client 8、antigravity_adapter 7）= **191 全绿**；四包 analy
 0 error / 0 warning（app 46 条 info 均为既有 SDK 弃用类）。连接器
 `node --check` + 纯函数自测（ISO/毫秒解析、三种附件块形）+ 固定 token 落盘
 复用实测通过。
+
+## 5j. 第十二轮真机复测（8 条，本轮收口）
+
+> 上轮（3e1ca8e）5 项后用户真机复测提出 8 条。关键活体取证：`agy acp` 探针
+> （initialize 290ms 正常返回 authMethods 非空；authenticate/session/new 全部
+> 挂起 60s+）+ DSH 引擎活体探针（`speech/catalog` 404 not found；
+> `pluginManager/listBundles` 实证 voice-input bundle `enabled=false
+> installed=false availability=installation`）+ 网络探针（google.com 000 /
+> antigravity.google.com 超时，无代理监听常用端口；而
+> `~/.gemini/antigravity-cli/conversations/*.db` mtime = 2027-01-01 14:55
+> 说明 IDE 曾可用——网络时有时无）。
+
+1. **语音「语音后备不可用」（双层根因，App 侧已修）**：
+   - **App 侧（真根因）**：#17 实现了 `SkWavRecorderImpl`（record 插件
+     16kHz WAV）却**从未接线**——`SkVoice.recorderFactory` 生产环境恒为
+     null，真机后备路径永远弹「语音后备不可用（本机录音组件缺失）」。修复 =
+     取值处默认回落插件实现（`effectiveRecorderFactory`，测试仍可注入）。
+   - **PC 侧（如实记录）**：本机引擎 `speech/*` 未挂载（catalog 404）——
+     `@deepseek-ai/dsh-experimental-voice-input-bundle` 在引擎插件注册表中
+     `enabled=false installed=false`。**需在引擎插件页安装「语音输入」实验包**
+     （装好后首次使用自动下载 SenseVoice 模型）。App 侧 `speechDictate`
+     对 404 现报精确原因（`speech_face_missing`：指明装哪个包），
+     不再笼统 transport failure。
+2. **AG 发送后看不到自己的消息**：根因 = 全链路无本地回显（agy 活体回合
+   不回 user_message_chunk，历史重放才有）→「切走再切回来才看到」。修复 =
+   连接器 prompt 收到即广播 user turn（发送即显示）+ 本回合内抑制真实
+   user_message_chunk 回声防重复（历史重放路径不受影响）。
+3. **AG 无「正在回复/恢复中」指示**：旧指示只覆盖「流式中」与「重放历史」
+   两态——prompt 已发但 agent 尚无输出帧的**静默窗口**无任何指示（真机上
+   agy 挂起时看起来像死机）。修复 = 客户端等待态（`isAwaitingReply` +
+   `awaitingSince`）+ 连接器 `turn_state` 帧（waiting→streaming→idle）+
+   UI「正在回复… · N 秒」呼吸指示；发送钮在等待期即切打断（回合确实已在
+   agent 侧）；180s 兜底定时防帧丢失。
+4. **ZCode 自动进分支/草稿工作区**：桌面端 activeWorkspace 本身常是
+   `draft-*` 草稿（为临时对话开的 worktree），旧实现跟随 activeWorkspace
+   静默进入且用户选择不持久化。修复 = ①用户显式选择按设备持久化
+   （`zcode.workspace.last.<deviceId>`），重连后回用户上次选择，不再跟桌面跑；
+   ②兜底顺序 = 用户选择 → 桌面 active → **第一个非草稿**可桥接 → 第一个；
+   ③草稿明示——侧栏工作区行与选择 sheet 均带「草稿」徽标
+   （`isDraftWorkspace`：purpose=conversation 或路径落
+   `.zcode\workspace\draft-*`）。
+5. **三平台「编辑后重新回复」**：
+   - **ZCode（协议原生）**：V4 命令表本就有 `editUserQuery`
+     （target={rowId,entityId}，workspaceMode=rewind；ack disposition
+     rewind/fork/blocked）与 `retryTurn`。落地：V4Row 增 entityId +
+     actions{canEdit,canRetry,canFork} 投影；长按用户消息 → 编辑后重发
+     （编辑框预填原文 → editUserQuery）；长按回复 → 重新回答（retryTurn）；
+     flags=false 时菜单置灰，桌面拒绝 reasonCode 透传 toast。
+   - **DSH（dsh-go 同款语义）**：`session/fork` 在目标用户消息**之前**精确
+     分叉（forkPointBeforePrompt：从 promptSeq-1 回走跳过
+     turn/step-start、system/message、agent/inbox/spliced 投递族）→ 自动打开
+     新分叉。长按用户消息 → 编辑后重发（原文回填输入框）；长按回复 →
+     重新回答（找到前一条提问 → fork → 原文重发；进行中 live 非空时拒绝、
+     带附件提问暂不支持）。原对话原样保留（引擎日志 append-only）。
+   - **AG（ACP 边界内）**：ACP v1 无历史截断/retry 接口 → 编辑后重发 =
+     填回输入框修改后作为新消息发送；重新回复 = 找前一条 user turn 重发。
+     菜单提示如实说明「原回合保留在上下文中」。
+6. **AG 发送后一直不回复**（与 2/3/7 同一次连不上回复的排查）：
+   - **根因（活体探针实证）**：连接器从未发 ACP `authenticate`——initialize
+     返回非空 `authMethods` 时规范要求先 authenticate；未认证时 agy acp 1.6.7
+     的 authenticate/session/* 全部**无限挂起**（后端网络不可达时同样挂起），
+     而 prompt 的 30 分钟超时期间 App 无任何反馈 →「一直不回复且看不到原因」。
+   - 修复（连接器）：initialize → authenticate（30s 快超时）→ 会话方法；
+     失败抛精确错误（指向代理/网络/`agy login`）；prompt 无输出看门狗
+     （90s 首份诊断系统帧 + 每 5 分钟再提示，回合不杀）；stopReason 非
+     end_turn 时如实透出；spawn error 事件接住（ENOENT 不再干等超时）。
+   - **环境阻塞（需你处理）**：本机当前访问不了 Google 后端（curl 实测
+     000/超时、无代理在跑）——AG 活体回复需恢复网络/代理后复测。
+7. **AG 附件无效**：两个断点都修了——①**WS 帧解析丢帧尾**（旧实现清整个
+   buffer，完整帧+不完整帧尾同批到达时帧尾被丢：大附件 prompt 帧跨 TCP 段
+   必损坏，且损坏帧被静默丢弃）；现按消费字节数保留余量（fake agy + 真 WS
+   客户端 1.2MB 帧按 8KB 分片冒烟通过）。②Agent 能力已确认
+   （`promptCapabilities{image,audio,embeddedContext}` = 支持），
+   App 侧链路（选文件→chip→prompt 帧 attachments）复核完好。
+8. **VCP 附件**：桥（ShorekeeperWeb v0.3.9）新增 `POST /api/upload`
+   （base64 → `uploads/` 落盘，返回 VCPChat 同款 `{type,src:file://…,name,size}`），
+   `/api/send` 带 `attachments`（写进用户消息 message.attachments——**桌面端
+   VCPChat 打开同一话题可见**），图片附件随生成请求走多模态 content
+   （data URL，GLM OpenAI 兼容面）。App 侧：输入栏 `+` → 选文件 → 上传 →
+   chips（≤6 个、≤20MB）→ 发送上行引用；`/file` 代理放行 uploads 目录。
+   **需重启桥加载新端点**。
+
+### 第十二轮测试台账
+
+core 4 / dsh_client 46（+2 speech 404 映射）/ zcode_client 79（+2 payload
+与 actions 投影）/ app 71（+3：AG 等待态 2 + 语音工厂 1；zcode_link +2：
+editUserQuery/retryTurn 命令形状 + 草稿工作区识别）= **200 全绿**；四包
+analyze 0 error / 0 warning。连接器 `node --check` + fake agy 端到端冒烟
+（auth→大帧分片 prompt→回显→turn_state→抑制回声→turn_end）通过；桥
+`node --check` 通过。
+

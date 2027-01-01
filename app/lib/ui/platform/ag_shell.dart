@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../../adapters/antigravity_adapter.dart';
@@ -445,12 +448,49 @@ class _AgyGuideCard extends StatelessWidget {
 
 // ═══════════════════════════ 连接后：对话范式 ═══════════════════════════
 
-class _ConversationPane extends StatelessWidget {
+class _ConversationPane extends StatefulWidget {
   const _ConversationPane({required this.connector, required this.skin, required this.onToast});
 
   final AgyConnectorClient connector;
   final PlatformSkin skin;
   final void Function(String) onToast;
+
+  @override
+  State<_ConversationPane> createState() => _ConversationPaneState();
+}
+
+class _ConversationPaneState extends State<_ConversationPane> {
+  // #18：转录长按菜单「编辑后重发」要填 composer 输入框——GlobalKey 直达。
+  final _composerKey = GlobalKey<_AgyComposerState>();
+
+  AgyConnectorClient get connector => widget.connector;
+  PlatformSkin get skin => widget.skin;
+  void Function(String) get onToast => widget.onToast;
+
+  /// #18 项 5：编辑后重发——把用户消息填回输入框（修改后发送；ACP 没有
+  /// 历史截断接口，发送的是新消息，原回合保留在上下文——提示里如实说明）。
+  void _editResend(AgyTurn turn) {
+    _composerKey.currentState?.prefill(turn.text);
+    onToast('已填入输入框——修改后发送（将作为新消息，原回合保留）');
+  }
+
+  /// #18 项 5：重新回复——找到该回复前最近的一条用户消息重发（ACP 无
+  /// retry 接口；同上，作为新消息发送）。
+  void _regenerate(String sid, AgyTurn assistantTurn) {
+    final turns = connector.transcriptOf(sid);
+    final i = turns.indexOf(assistantTurn);
+    if (i < 0) return;
+    for (var k = i - 1; k >= 0; k--) {
+      if (turns[k].kind == 'user') {
+        final text = turns[k].text.trim();
+        if (text.isEmpty) return;
+        connector.sendPrompt(sid, text);
+        onToast('已重发上一条提问——等待新回复（原回合保留在上下文中）');
+        return;
+      }
+    }
+    onToast('找不到这条回复对应的提问');
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -476,10 +516,21 @@ class _ConversationPane extends StatelessWidget {
         Expanded(
           child: sid == null
               ? const _EmptySessionState()
-              : _AgyTranscript(connector: connector, sessionId: sid, skin: skin),
+              : _AgyTranscript(
+                  connector: connector,
+                  sessionId: sid,
+                  skin: skin,
+                  onEditResend: _editResend,
+                  onRegenerate: (t) => _regenerate(sid, t),
+                ),
         ),
         // 输入栏（附件 + 语音 + 发送/打断 + 配置 chip）
-        _AgyComposer(connector: connector, skin: skin, onToast: onToast),
+        _AgyComposer(
+          key: _composerKey,
+          connector: connector,
+          skin: skin,
+          onToast: onToast,
+        ),
         const SizedBox(height: 6),
       ],
     );
@@ -517,31 +568,55 @@ class _EmptySessionState extends StatelessWidget {
 
 /// 会话转录流：turn 帧气泡。reverse ListView 天然贴底。
 class _AgyTranscript extends StatelessWidget {
-  const _AgyTranscript({required this.connector, required this.sessionId, required this.skin});
+  const _AgyTranscript({
+    required this.connector,
+    required this.sessionId,
+    required this.skin,
+    required this.onEditResend,
+    required this.onRegenerate,
+  });
 
   final AgyConnectorClient connector;
   final String sessionId;
   final PlatformSkin skin;
+  final void Function(AgyTurn) onEditResend;
+  final void Function(AgyTurn) onRegenerate;
 
   @override
   Widget build(BuildContext context) {
     final turns = connector.transcriptOf(sessionId).reversed.toList();
     final loading = connector.isHistoryLoading(sessionId);
+    final awaiting = connector.isAwaitingReply(sessionId) &&
+        !connector.isStreaming(sessionId);
+    final banner = loading || awaiting;
     return TechScrollFeedback(
       color: skin.accent,
       child: ListView.builder(
         reverse: true,
         padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-        itemCount: turns.length + (loading ? 1 : 0),
+        itemCount: turns.length + (banner ? 1 : 0),
         itemBuilder: (context, i) {
-          if (loading && i == 0) {
-            return const Padding(
-              padding: EdgeInsets.symmetric(vertical: 6),
-              child: Center(child: _HistoryLoadingChip()),
+          if (banner && i == 0) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Center(
+                // #18 项 3：历史重放中 / 等待回复中——发送后不再毫无动静。
+                child: banner && loading
+                    ? const _HistoryLoadingChip()
+                    : _AwaitingReplyChip(
+                        color: skin.accent,
+                        since: connector.awaitingSince(sessionId),
+                      ),
+              ),
             );
           }
-          final idx = loading ? i - 1 : i;
-          return _AgyTurnBubble(turn: turns[idx], skin: skin);
+          final idx = banner ? i - 1 : i;
+          return _AgyTurnBubble(
+            turn: turns[idx],
+            skin: skin,
+            onEditResend: turns[idx].kind == 'user' ? () => onEditResend(turns[idx]) : null,
+            onRegenerate: turns[idx].kind == 'text' ? () => onRegenerate(turns[idx]) : null,
+          );
         },
       ),
     );
@@ -587,13 +662,121 @@ class _HistoryLoadingChipState extends State<_HistoryLoadingChip>
   }
 }
 
+/// #18 项 3：「正在回复…·N 秒」呼吸指示（prompt 已发、agent 尚无输出帧）。
+/// 连接器的 turn_state 帧 / turn_end / 看门狗系统帧都会收束它。
+class _AwaitingReplyChip extends StatefulWidget {
+  const _AwaitingReplyChip({required this.color, this.since});
+
+  final Color color;
+  final DateTime? since;
+
+  @override
+  State<_AwaitingReplyChip> createState() => _AwaitingReplyChipState();
+}
+
+class _AwaitingReplyChipState extends State<_AwaitingReplyChip>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 800))
+        ..repeat(reverse: true);
+  late final Timer _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+    if (mounted) setState(() {});
+  });
+
+  @override
+  void dispose() {
+    _tick.cancel();
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final secs = widget.since == null
+        ? null
+        : DateTime.now().difference(widget.since!).inSeconds;
+    return FadeTransition(
+      opacity: Tween(begin: 0.45, end: 1.0).animate(
+          CurvedAnimation(parent: _c, curve: Curves.easeInOut)),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox.square(
+            dimension: 10,
+            child: CircularProgressIndicator(strokeWidth: 1.3, color: widget.color),
+          ),
+          const SizedBox(width: 7),
+          Text(secs == null ? '正在回复…' : '正在回复… · $secs 秒',
+              style: const TextStyle(color: Tech.inkDim, fontSize: 11.5)),
+        ],
+      ),
+    );
+  }
+}
+
 /// turn 气泡：user 右侧 / text 左侧 Markdown / thinking 暗色 / step 步骤条 /
-/// system 居中说明。
+/// system 居中说明。#18 项 5：user/text 长按菜单（复制 / 编辑后重发 / 重新回复）。
 class _AgyTurnBubble extends StatelessWidget {
-  const _AgyTurnBubble({required this.turn, required this.skin});
+  const _AgyTurnBubble({
+    required this.turn,
+    required this.skin,
+    this.onEditResend,
+    this.onRegenerate,
+  });
 
   final AgyTurn turn;
   final PlatformSkin skin;
+  final VoidCallback? onEditResend;
+  final VoidCallback? onRegenerate;
+
+  void _menu(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 6),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Text(
+                turn.text.length > 60 ? '${turn.text.substring(0, 60)}…' : turn.text,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Tech.inkFaint, fontSize: 11.5),
+              ),
+            ),
+            _tile(ctx, Icons.copy_rounded, '复制', () async {
+              await Clipboard.setData(ClipboardData(text: turn.text));
+              if (ctx.mounted) Navigator.pop(ctx);
+            }),
+            if (onEditResend != null)
+              _tile(ctx, Icons.edit_rounded, '编辑后重发', () {
+                Navigator.pop(ctx);
+                onEditResend!();
+              }),
+            if (onRegenerate != null)
+              _tile(ctx, Icons.refresh_rounded, '重新回复', () {
+                Navigator.pop(ctx);
+                onRegenerate!();
+              }),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _tile(BuildContext ctx, IconData icon, String label, VoidCallback onTap,
+      {bool enabled = true}) {
+    return ListTile(
+      dense: true,
+      enabled: enabled,
+      leading: Icon(icon, size: 19, color: enabled ? skin.accent : Tech.inkFaint),
+      title: Text(label, style: const TextStyle(color: Tech.ink, fontSize: 13.5)),
+      onTap: enabled ? onTap : null,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -601,26 +784,31 @@ class _AgyTurnBubble extends StatelessWidget {
       case 'user':
         return Align(
           alignment: Alignment.centerRight,
-          child: Container(
-            margin: const EdgeInsets.only(left: 44, top: 4, bottom: 4),
-            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-            constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.8),
-            decoration: BoxDecoration(
-              color: skin.accent.withValues(alpha: 0.16),
-              borderRadius: const BorderRadius.only(
-                topLeft: Radius.circular(15), topRight: Radius.circular(15),
-                bottomLeft: Radius.circular(15), bottomRight: Radius.circular(3),
+          child: GestureDetector(
+            onLongPress: () => _menu(context),
+            child: Container(
+              margin: const EdgeInsets.only(left: 44, top: 4, bottom: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+              constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.8),
+              decoration: BoxDecoration(
+                color: skin.accent.withValues(alpha: 0.16),
+                borderRadius: const BorderRadius.only(
+                  topLeft: Radius.circular(15), topRight: Radius.circular(15),
+                  bottomLeft: Radius.circular(15), bottomRight: Radius.circular(3),
+                ),
+                border: Border.all(color: skin.accent.withValues(alpha: 0.45), width: 0.8),
               ),
-              border: Border.all(color: skin.accent.withValues(alpha: 0.45), width: 0.8),
+              child: SelectableText(turn.text,
+                  style: const TextStyle(color: Tech.ink, fontSize: 14, height: 1.45)),
             ),
-            child: SelectableText(turn.text,
-                style: const TextStyle(color: Tech.ink, fontSize: 14, height: 1.45)),
           ),
         );
       case 'thinking':
         return Align(
           alignment: Alignment.centerLeft,
-          child: Container(
+          child: GestureDetector(
+            onLongPress: () => _menu(context),
+            child: Container(
             margin: const EdgeInsets.only(right: 44, top: 3, bottom: 3),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.86),
@@ -643,6 +831,7 @@ class _AgyTurnBubble extends StatelessWidget {
                         color: Tech.inkDim.withValues(alpha: 0.85),
                         fontSize: 12.5, height: 1.5, fontStyle: FontStyle.italic)),
               ],
+            ),
             ),
           ),
         );
@@ -676,7 +865,9 @@ class _AgyTurnBubble extends StatelessWidget {
       default: // text（assistant）
         return Align(
           alignment: Alignment.centerLeft,
-          child: TechFlowBorder(
+          child: GestureDetector(
+            onLongPress: () => _menu(context),
+            child: TechFlowBorder(
             color: skin.primary,
             radius: 15,
             intensity: 0.6,
@@ -718,6 +909,7 @@ class _AgyTurnBubble extends StatelessWidget {
               ),
             ),
           ),
+          ),
         );
     }
   }
@@ -756,7 +948,12 @@ class _BreathCursorState extends State<_BreathCursor>
 
 /// 输入栏：附件（+）+ 语音 + 发送/打断 + 「模型·思考·模式」chip 行。
 class _AgyComposer extends StatefulWidget {
-  const _AgyComposer({required this.connector, required this.skin, required this.onToast});
+  const _AgyComposer({
+    super.key,
+    required this.connector,
+    required this.skin,
+    required this.onToast,
+  });
 
   final AgyConnectorClient connector;
   final PlatformSkin skin;
@@ -779,6 +976,17 @@ class _AgyComposerState extends State<_AgyComposer> {
 
   AgyConnectorClient get connector => widget.connector;
 
+  /// #18 项 5：转录长按「编辑后重发」——填回输入框并聚焦。
+  void prefill(String text) {
+    _input
+      ..text = text
+      ..selection = TextSelection.collapsed(offset: text.length);
+  }
+
+  /// 回合进行中（流式 or 已发送但 agent 尚无输出）——发送钮此时是打断。
+  bool _busy(String sid) =>
+      connector.isStreaming(sid) || connector.isAwaitingReply(sid);
+
   void _send() {
     final t = _input.text.trim();
     final sid = connector.activeSessionId;
@@ -786,7 +994,7 @@ class _AgyComposerState extends State<_AgyComposer> {
       widget.onToast('先在左侧选择或新建一个会话');
       return;
     }
-    if (connector.isStreaming(sid)) {
+    if (_busy(sid)) {
       connector.interrupt(sid);
       return;
     }
@@ -864,7 +1072,8 @@ class _AgyComposerState extends State<_AgyComposer> {
   Widget build(BuildContext context) {
     final skin = widget.skin;
     final sid = connector.activeSessionId;
-    final streaming = sid != null && connector.isStreaming(sid);
+    // #18 项 3：等待回复期同样切换到打断态（回合确实已在 agent 侧进行）
+    final streaming = sid != null && _busy(sid);
     return Padding(
       padding: EdgeInsets.only(
         left: 12, right: 12,
@@ -1394,7 +1603,8 @@ class _AgySidebarState extends State<_AgySidebar> {
                               title: s.title,
                               updatedAt: s.updatedAt,
                               hasTranscript: connector.transcriptOf(s.id).isNotEmpty,
-                              streaming: connector.isStreaming(s.id),
+                              streaming: connector.isStreaming(s.id) ||
+                                  connector.isAwaitingReply(s.id),
                               active: isActive,
                               accent: skin.accent,
                               onTap: () {

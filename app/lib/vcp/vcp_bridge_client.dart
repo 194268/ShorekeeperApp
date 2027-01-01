@@ -12,9 +12,11 @@ import 'package:flutter/foundation.dart';
 /// GET  /api/events  → SSE（chat-end / history / topic-activity / online / offline）
 /// GET  /api/usage   → {ok, cached, level, windows:[{scope,percentage,nextResetTime}], monthly:{used,limit}, fetchedAt}
 ///                    错误：{ok:false, error:TOKEN_EXPIRED|TOKEN_MISSING|UPSTREAM_ERROR, message}
-/// POST /api/send    {text} / POST /api/interrupt / POST /api/regenerate
+/// POST /api/send    {text, attachments?} / POST /api/interrupt / POST /api/regenerate
 /// POST /api/edit    {messageId, newText, regen}
 /// POST /api/delete  {messageId}   （v0.3.8：assistant 删该条 / user 删该条及其后）
+/// POST /api/upload  {name, mime, dataB64} → {ok, url:file://…, attachment:{type,src,name,size}}
+///                   （v0.3.9：附件落盘 uploads/；#18 项 8）
 /// POST /api/topics/create {name} / POST /api/topics/switch {topicId}
 ///
 /// 鉴权：桥 skweb.config.json token 非空时需 `?token=` 或 `x-sk-token` 头
@@ -148,7 +150,28 @@ class VcpBridgeClient {
 
   // ---- 对话动作 ----
 
-  Future<void> send(String text) => _postJson('/api/send', {'text': text});
+  Future<void> send(String text, {List<Map<String, dynamic>>? attachments}) =>
+      _postJson('/api/send', {
+        'text': text,
+        // #18 项 8：已上传附件的引用（/api/upload 返回的 url/name/mime/size）
+        if (attachments != null && attachments.isNotEmpty) 'attachments': attachments,
+      });
+
+  /// #18 项 8：附件上传（桥 v0.3.9）——base64 → 桥 uploads/ 落盘 →
+  /// 返回 {url, name, mime, size, attachment:{type,src,name,size}}（VCPChat
+  /// 同款形状；桌面端打开同一话题可见）。
+  Future<Map<String, dynamic>> uploadAttachment(
+      String name, String mime, Uint8List bytes) async {
+    final j = await _postJson('/api/upload', {
+      'name': name,
+      'mime': mime,
+      'dataB64': base64Encode(bytes),
+    });
+    if (j['ok'] != true) {
+      throw VcpBridgeException((j['error'] ?? '上传失败').toString());
+    }
+    return j;
+  }
 
   Future<void> interrupt() => _postJson('/api/interrupt', {});
 

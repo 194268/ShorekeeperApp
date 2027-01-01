@@ -4,6 +4,7 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shorekeeper_core/shorekeeper_core.dart';
 import 'package:zcode_client/zcode_client.dart';
 
@@ -765,24 +766,80 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     // （桌面会话按工作区隔离，只桥一个工作区 = 只能看到它的会话；
     // 切换 = 断开当前桥 → 对新工作区重开桥 → 重新引导列表）。
     _workspaces = workspaces;
-    // 选工作区：桌面端当前所在（initialViewState）优先 → 可桥接的 → 第一个
+    // #18 项 4：选工作区——**用户上次的显式选择**（按设备持久化）优先于
+    // 桌面 activeWorkspace：桌面经常停在草稿工作区（draft-*），旧实现跟着
+    // activeWorkspace 走 = 用户没选就自动进了分支/草稿工作区。兜底顺序：
+    // 用户选择 → 桌面 active → 第一个非草稿可桥接 → 第一个可桥接。
     final initial = result['initialViewState'];
     final preferredKey = initial is Map
         ? initial['activeWorkspaceKey']?.toString()
         : null;
     _activeTaskId = initial is Map ? initial['activeTaskId']?.toString() : null;
+    final savedKey = await _loadSavedWorkspaceKey();
     Map<String, dynamic>? ws;
     for (final w in workspaces) {
-      if (_canBridge(w) && zcodeWorkspaceKey(w) == preferredKey) {
+      if (_canBridge(w) && zcodeWorkspaceKey(w) == savedKey) {
         ws = w;
         break;
       }
     }
-    ws ??= workspaces.firstWhere(_canBridge, orElse: () => workspaces.first);
+    if (ws != null) {
+      _logLine('workspace（用户上次选择）→ ${ws['label'] ?? zcodeWorkspaceKey(ws)}');
+    } else {
+      for (final w in workspaces) {
+        if (_canBridge(w) && zcodeWorkspaceKey(w) == preferredKey) {
+          ws = w;
+          break;
+        }
+      }
+      if (ws == null) {
+        for (final w in workspaces) {
+          if (_canBridge(w) && !isDraftWorkspace(w)) {
+            ws = w;
+            break;
+          }
+        }
+      }
+      ws ??= workspaces.firstWhere(_canBridge, orElse: () => workspaces.first);
+    }
     _activeWorkspace = ws;
     _activeWorkspaceKey = zcodeWorkspaceKey(ws);
     _logLine('workspace → ${ws['label'] ?? _activeWorkspaceKey}（key=$_activeWorkspaceKey）');
     await _openBridge(gen);
+  }
+
+  /// #18 项 4：草稿/会话型工作区识别（桌面为临时对话开的 worktree，
+  /// workspacePurpose='conversation' 或路径落在 .zcode\workspace\draft-*）。
+  static bool isDraftWorkspace(Map<String, dynamic> w) {
+    if (w['workspacePurpose']?.toString() == 'conversation') return true;
+    final path = w['workspacePath']?.toString() ?? '';
+    return path.contains(RegExp(r'\.zcode[\\/]workspace[\\/]draft-'));
+  }
+
+  /// #18 项 4：用户显式选择的工作区按设备持久化（shared_preferences，
+  /// 非敏感元数据；自动选择不写——只有用户在 sheet 里点选才落盘）。
+  static const _wsPrefPrefix = 'zcode.workspace.last.';
+  String? get _wsPrefKey =>
+      _activeDeviceId == null ? null : '$_wsPrefPrefix$_activeDeviceId';
+
+  Future<String?> _loadSavedWorkspaceKey() async {
+    final key = _wsPrefKey;
+    if (key == null) return null;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _saveWorkspaceKey(String key) async {
+    final prefKey = _wsPrefKey;
+    if (prefKey == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(prefKey, key);
+    } catch (_) {}
   }
 
   /// 引导拿到的桌面工作区全集（复测 #15 项 1a：工作区选择器数据源）。
@@ -807,6 +864,8 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     _logLine('workspace switch → ${ws['label'] ?? key}');
     _activeWorkspace = ws;
     _activeWorkspaceKey = key;
+    // #18 项 4：显式选择落盘——此后重连/重启都回这里，不再跟桌面 active 跑
+    await _saveWorkspaceKey(key);
     // 换工作区后旧工作区的行缓存与 V4 会话态全部作废
     //（_v4Sessions 不清的话 _resubscribeConversations 会把旧工作区的
     // sessionId 拿到新 scope 下重订——桌面必拒，徒增 AgentErrorEvent 噪声）
@@ -1996,6 +2055,24 @@ class ZcodeAdapter extends ChangeNotifier implements AgentAdapter {
     final st = _v4Sessions.remove(sessionId);
     st?.subscriptionId = null;
     notifyListeners();
+  }
+
+  /// #18 项 5：编辑用户消息后重发（V4 editUserQuery——桌面回退到该消息
+  /// 之前并按新文本重跑；ack disposition = rewind|fork|blocked）。
+  /// 行级 flags（canEdit）由 UI 预判；这里只透传桌面拒绝原因。
+  Future<void> editUserQuery(String sessionId, int rowId, String entityId,
+      String newText) async {
+    final t = newText.trim();
+    if (t.isEmpty) throw StateError('编辑后的消息不能为空');
+    await _command(sessionId, V4Commands.editUserQuery,
+        V4Commands.editUserQueryPayload(rowId, entityId, t));
+  }
+
+  /// #18 项 5：对某个回合重新回复（V4 retryTurn——桌面回退到该回合之前
+  /// 重新生成；通常只对最后一条回复可用，桌面会给 reasonCode）。
+  Future<void> retryTurn(String sessionId, int rowId, String entityId) async {
+    await _command(sessionId, V4Commands.retryTurn,
+        V4Commands.retryTurnPayload(rowId, entityId));
   }
 
   /// 重命名会话（V4Commands.renameSession；本端行缓存同步改标题并广播

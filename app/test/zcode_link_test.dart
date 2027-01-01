@@ -529,4 +529,49 @@ void main() {
     expect((quotes.first as Map)['senderName'], 'assistant');
     await a.dispose();
   });
+
+  test('#18 项 5：editUserQuery（rewind 档）与 retryTurn 命令形状', () async {
+    final d = _Desktop();
+    final a = await _login(d);
+    expect(await _until(() async => a.linkPhase == 'ready'), isTrue);
+    await a.editUserQuery('sess_new', 12, 'ent-12', '改后的问题');
+    var env = d.commands.last['envelope'] as Map<String, dynamic>;
+    expect(env['type'], 'editUserQuery');
+    expect((env['payload'] as Map)['target'],
+        {'rowId': 12, 'entityId': 'ent-12'});
+    expect((env['payload'] as Map)['newText'], '改后的问题');
+    expect((env['payload'] as Map)['workspaceMode'], 'rewind');
+
+    await a.retryTurn('sess_new', 13, 'ent-13');
+    env = d.commands.last['envelope'] as Map<String, dynamic>;
+    expect(env['type'], 'retryTurn');
+    expect((env['payload'] as Map)['target'], {'rowId': 13, 'entityId': 'ent-13'});
+    await a.dispose();
+  });
+
+  test('#18 项 4：草稿工作区识别（draft 路径与 conversation 用途）', () {
+    expect(
+        ZcodeAdapter.isDraftWorkspace({
+          'workspacePath': r'C:' + chr92 + 'Users' + chr92 + 'syc' + chr92 +
+              '.zcode' + chr92 + 'workspace' + chr92 + 'draft-abc123',
+          'label': 'draft-abc123',
+        }),
+        isTrue,
+        reason: '路径落在 .zcode\workspace\draft- 的草稿工作区');
+    expect(
+        ZcodeAdapter.isDraftWorkspace({
+          'workspacePath': r'D:' + chr92 + 'my-project',
+          'workspacePurpose': 'conversation',
+        }),
+        isTrue,
+        reason: '桌面为临时对话开的工作区');
+    expect(
+        ZcodeAdapter.isDraftWorkspace({
+          'workspacePath': r'D:' + chr92 + 'my-project',
+          'workspacePurpose': 'project',
+        }),
+        isFalse);
+  });
 }
+
+final chr92 = String.fromCharCode(92); // 反斜杠（避免原始串可读性陷阱）

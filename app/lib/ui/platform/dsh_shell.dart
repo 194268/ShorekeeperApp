@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:dsh_client/dsh_client.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:share_plus/share_plus.dart';
 import '../voice_input.dart';
@@ -16,6 +17,7 @@ import '../../design/tech_background.dart';
 import '../../design/tech_theme.dart';
 import '../../state/app_controller.dart';
 import '../mascot_media.dart';
+import '../toast.dart';
 import '../mascots.dart';
 import '../portal_button.dart';
 
@@ -379,6 +381,124 @@ class _ChatViewState extends State<_ChatView> {
     _scrollBottom();
   }
 
+  // ═══ #18 项 5：编辑后重发 / 重新回答（协议层 = session/fork before-prompt） ═══
+
+  DshStore get store => widget.store;
+
+  void _userMessageMenu(DshUserMessage m) {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.copy_rounded, size: 18),
+              title: const Text('复制', style: TextStyle(fontSize: 13.5)),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await Clipboard.setData(ClipboardData(text: m.text));
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.edit_rounded, size: 18),
+              title: const Text('编辑后重发（原对话保留）',
+                  style: TextStyle(fontSize: 13.5)),
+              onTap: () {
+                Navigator.pop(ctx);
+                _editResend(m);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _assistantMessageMenu(DshAssistantMessage m) {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.copy_rounded, size: 18),
+              title: const Text('复制', style: TextStyle(fontSize: 13.5)),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await Clipboard.setData(ClipboardData(text: m.text));
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.refresh_rounded, size: 18),
+              title: const Text('重新回答（在新分叉中重跑提问）',
+                  style: TextStyle(fontSize: 13.5)),
+              onTap: () {
+                Navigator.pop(ctx);
+                _regenerate(m);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 编辑后重发：分叉到这条消息之前 → 原文回填输入框（用户改完自己发送）。
+  Future<void> _editResend(DshUserMessage m) async {
+    final sid = store.active;
+    if (sid == null) return;
+    try {
+      await store.forkBeforeUserMessage(sid, m.seq);
+      if (!mounted) return;
+      setState(() {
+        _input.text = m.text;
+        _input.selection = TextSelection.collapsed(offset: m.text.length);
+      });
+      SkToast.show(context, platform: 'DSH', message: '已填入输入框——修改后发送即重新开始这一轮', error: false);
+    } catch (e) {
+      SkToast.show(context, platform: 'DSH', message: '编辑重发失败：$e');
+    }
+  }
+
+  /// 重新回答：找到该回复前最近一条用户提问 → 分叉 → 原文重发。
+  /// dsh-go 同款约束：回合进行中不可用（live 非空 = 正在流式）。
+  Future<void> _regenerate(DshAssistantMessage m) async {
+    final sid = store.active;
+    if (sid == null) return;
+    if (store.live != null) {
+      SkToast.show(context, platform: 'DSH', message: '当前回合仍在生成——先停止再重新回答');
+      return;
+    }
+    final items = store.transcript.items;
+    final i = items.indexOf(m);
+    DshUserMessage? prompt;
+    for (var k = i - 1; k >= 0; k--) {
+      if (items[k] is DshUserMessage) {
+        prompt = items[k] as DshUserMessage;
+        break;
+      }
+    }
+    if (prompt == null || prompt.text.trim().isEmpty) {
+      SkToast.show(context, platform: 'DSH', message: '找不到这条回复对应的提问');
+      return;
+    }
+    if (prompt.attachments.isNotEmpty) {
+      SkToast.show(context, platform: 'DSH', message: '带附件的提问暂不支持重新回答（附件需重新上传）');
+      return;
+    }
+    try {
+      await store.forkBeforeUserMessage(sid, prompt.seq);
+      await store.prompt([
+        {'type': 'text', 'text': prompt.text},
+      ]);
+      SkToast.show(context, platform: 'DSH', message: '正在重新回答（原对话保留）', error: false);
+    } catch (e) {
+      SkToast.show(context, platform: 'DSH', message: '重新回答失败：$e');
+    }
+  }
+
   Future<void> _upload() async {
     const typeGroup = XTypeGroup(label: '文件'); // ignore: 非常量构造亦可
     final file = await openFile(acceptedTypeGroups: [typeGroup]);
@@ -495,16 +615,22 @@ class _ChatViewState extends State<_ChatView> {
           attachments: m.attachments,
           source: m.source,
           color: skin.primary,
+          // #18 项 5：长按 → 复制 / 编辑后重发（fork-before-prompt）
+          onLongPress: () => _userMessageMenu(m),
         );
       case DshAssistantMessage m:
-        return _AssistantBubble(
-          text: m.text,
-          reasoning: m.reasoning,
-          model: m.model ?? m.provider,
-          usage: m.usage,
-          messageId: m.messageId,
-          store: widget.store,
-          skin: skin,
+        return GestureDetector(
+          // #18 项 5：长按 → 复制 / 重新回答（fork 到提问前重发）
+          onLongPress: () => _assistantMessageMenu(m),
+          child: _AssistantBubble(
+            text: m.text,
+            reasoning: m.reasoning,
+            model: m.model ?? m.provider,
+            usage: m.usage,
+            messageId: m.messageId,
+            store: widget.store,
+            skin: skin,
+          ),
         );
       case DshToolActivity t:
         return _ToolCard(t: t, accent: skin.accent);
@@ -661,6 +787,7 @@ class _UserBubble extends StatelessWidget {
     required this.attachments,
     required this.source,
     required this.color,
+    this.onLongPress,
   });
 
   final String text;
@@ -668,11 +795,16 @@ class _UserBubble extends StatelessWidget {
   final String? source;
   final Color color;
 
+  /// #18 项 5：长按 → 复制 / 编辑后重发。
+  final VoidCallback? onLongPress;
+
   @override
   Widget build(BuildContext context) {
     final isSteer = source == 'steer';
-    // 复测 #4：流动边框（用户/插话）
-    return Align(
+    // 复测 #4：流动边框（用户/插话）；#18 项 5：长按 → 复制 / 编辑后重发
+    return GestureDetector(
+      onLongPress: onLongPress,
+      child: Align(
       alignment: Alignment.centerRight,
       child: TechFlowBorder(
         color: color,
@@ -714,6 +846,7 @@ class _UserBubble extends StatelessWidget {
           ],
         ),
         ),
+      ),
       ),
     );
   }
@@ -1144,7 +1277,7 @@ class _LiveBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Align(
+    final body = Align(
       alignment: Alignment.centerLeft,
       child: Container(
         margin: const EdgeInsets.only(right: 34, top: 4, bottom: 4),
@@ -1187,6 +1320,7 @@ class _LiveBubble extends StatelessWidget {
         ),
       ),
     );
+    return body;
   }
 }
 

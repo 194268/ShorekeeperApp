@@ -234,6 +234,14 @@ void main() {
     expect(opts['partialResults'], isTrue);
     await flushToastTimers(tester);
   });
+
+    // #18 真根因：SkWavRecorderImpl 上一轮已实现但从未接线——生产环境
+    // factory 恒为 null，真机永远弹「语音后备不可用（本机录音组件缺失）」。
+    // 现取值处默认回落到插件实现（测试仍可注入假体）。
+    test('#18 项 1：recorderFactory 未注入时默认回落插件实现', () {
+      SkVoice.recorderFactory = null;
+      expect(SkVoice.effectiveRecorderFactory(), isA<SkWavRecorderImpl>());
+    });
 }
 
 /// 录音器假体（权限可控 / 停录返回预置 WAV）。

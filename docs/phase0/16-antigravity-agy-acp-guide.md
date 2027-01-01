@@ -4,6 +4,8 @@
 > GitHub 仓库页两次 ECONNRESET 未验证（归属取自 PyPI 元数据）。
 > 本篇回答三个问题：**`agy acp` 是什么、agy-remote 是什么、agy-acp 是什么**，
 > 以及**在守岸人 App 里怎么用、边界在哪**。日期：2026-12-28；复测 #17（2027-01-01）更新：固定 token、ACP config options（模型/思考/模式）、附件上传、Custom Tabs 路线移除。
+> 复测 #18（2027-01-02）更新：**authenticate 必要性活体实证**（见 §8）、
+> 发送即回显 + turn_state、无输出看门狗、WS 大帧解析修正、附件链路修正。
 
 ## 1. 三者是什么（一句话 + 关系）
 
@@ -144,3 +146,33 @@ PC 侧跑一个薄连接器 spawn `agy acp`，把 ACP 事件翻成 JSON 帧经 W
 - `speech/transcribe`（DSH 引擎语音面）已按 typert 逐键实现并信封级测试，
   活体识别质量待真机复测（PC 侧 SenseVoice 首次使用会先 prepare 下载模型，
   App 内有 6 分钟准备等待与进度提示）。
+
+## 8. 复测 #18 · `agy acp` 活体探针记录（2027-01-02，本机）
+
+| 步骤 | 结果 |
+|---|---|
+| `initialize`（协议版本 1） | ✅ 290ms；`agentInfo = Antigravity ACP Server 1.6.7`；`promptCapabilities{image:true, audio:true, embeddedContext:true}`（**附件内容块受支持**）；`authMethods = [oauth-personal（Continue with Google）, gemini-api-key, agent-platform]` |
+| `authenticate`（不先认证直接调） | ❌ **60s 无响应（挂起）** |
+| `session/new`（不先认证直接调） | ❌ **45s 无响应（挂起）** |
+| `session/list`（不先认证直接调） | ❌ **30s 无响应（挂起）** |
+
+**结论（#18 项 6 根因）**：`authMethods` 非空时 ACP 规范要求客户端先
+`authenticate` 再用会话方法；未认证（或后端不可达——本机当时 curl
+google.com 000 / antigravity.google.com 超时，无代理监听）时 agy acp 对
+会话方法**无限挂起而非报错**。这正是「AG 发送后一直不回复、无报错」的
+直接原因，也让「session/list 挂起 → 短命进程兜底也挂起」的现象闭环。
+
+**连接器（tooling/agy_connector.js）#18 相应改造**：
+1. initialize → `authenticate`（首选 method，30s 快超时；失败抛精确错误：
+   检查代理/网络或先 `agy login`）→ 才执行 session/*；网络恢复后下次调用自动重试。
+2. prompt 收到即回显 user turn（App 发送即见自己的消息）+ `turn_state`
+   帧（waiting→streaming→idle）+ 无输出看门狗（90s 首份诊断、此后每 5 分钟）。
+3. `stopReason` 非 end_turn 如实透出；spawn error 事件接住（ENOENT 快速报错）。
+4. WS 帧解析按消费字节保留不完整帧尾（大附件 prompt 帧跨 TCP 段不再损坏）。
+5. `session/list` 认证失败时直接退本地目录扫描（不再空烧短命进程超时）。
+
+**环境前提（用户侧）**：`agy acp` 需要本机能访问 Google 后端
+（antigravity.google.com / cloudcode-pa.googleapis.com）。#18 探针当时
+网络不可达——恢复代理/网络（或 Tailscale 出口）后按 §6 路线 A 复测；
+连接器会在控制台与 App 两侧给出精确的失败原因。
+

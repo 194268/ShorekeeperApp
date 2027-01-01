@@ -236,4 +236,33 @@ void main() {
       );
     });
   });
+
+
+  group('#18 项 1 · 引擎未装语音插件 → 精确错误', () {
+    test('speech/catalog 404 → speech_face_missing（voice-input bundle 未安装）', () async {
+      final c = mk(MockClient((req) async {
+        captured = jsonDecode(utf8.decode(req.bodyBytes)) as Map<String, dynamic>;
+        return http.Response('not found', 404);
+      }));
+      await expectLater(
+        c.speechDictate(Uint8List.fromList(List.filled(64, 0))),
+        throwsA(isA<DshRpcException>()
+            .having((e) => e.code, 'code', 'speech_face_missing')
+            .having((e) => e.message, 'message', contains('voice-input-bundle'))),
+      );
+    });
+
+    test('speech/catalog 其他传输错误原样透传（不误报缺插件）', () async {
+      final c = mk(MockClient((req) async {
+        captured = jsonDecode(utf8.decode(req.bodyBytes)) as Map<String, dynamic>;
+        return http.Response('boom', 500);
+      }));
+      await expectLater(
+        c.speechDictate(Uint8List.fromList(List.filled(64, 0))),
+        throwsA(isA<DshRpcException>()
+            .having((e) => e.code, 'code', 'transport')
+            .having((e) => e.message, 'message', isNot(contains('voice-input')))),
+      );
+    });
+  });
 }

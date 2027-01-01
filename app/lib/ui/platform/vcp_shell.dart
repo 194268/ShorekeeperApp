@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -54,6 +55,9 @@ class _VcpShellState extends State<VcpShell> {
   List<VcpMessage> _messages = [];
   String? _error;
   bool _sending = false;
+  // #18 项 8：待发送附件（/api/upload 返回的引用；发送时随 /api/send 上行）
+  final List<Map<String, dynamic>> _pendingAttachments = [];
+  bool _uploading = false;
   bool get _busy => _state?.busy ?? false;
 
   StreamSubscription<VcpSseEvent>? _sseSub;
@@ -163,22 +167,60 @@ class _VcpShellState extends State<VcpShell> {
 
   Future<void> _send() async {
     final text = _input.text.trim();
-    if (text.isEmpty || _busy || _sending) return;
+    final atts = List<Map<String, dynamic>>.from(_pendingAttachments);
+    if ((text.isEmpty && atts.isEmpty) || _busy || _sending) return;
     setState(() {
       _sending = true;
       _input.clear();
-    });    try {
-      await _bridge.send(text);
+      _pendingAttachments.clear();
+    });
+    try {
+      await _bridge.send(text, attachments: atts);
       if (mounted) setState(() => _error = null);
     } catch (e) {
       if (mounted) {
         setState(() {
           _error = '发送失败：$e';
           _input.text = text;
+          _pendingAttachments.addAll(atts);
         });
       }
     } finally {
       if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  /// #18 项 8：选文件 → /api/upload 落盘 → 待发 chip（≤6 个，各 ≤20MB）。
+  Future<void> _attach() async {
+    if (_uploading) return;
+    const typeGroup = XTypeGroup(label: '任意文件');
+    final file = await openFile(acceptedTypeGroups: [typeGroup]);
+    if (file == null) return;
+    if (_pendingAttachments.length >= 6) {
+      if (mounted) setState(() => _error = '单条消息最多 6 个附件');
+      return;
+    }
+    setState(() => _uploading = true);
+    try {
+      final bytes = await file.readAsBytes();
+      if (bytes.length > 20 * 1024 * 1024) {
+        if (mounted) setState(() => _error = '附件超过 20MB 上限');
+        return;
+      }
+      final mime = file.mimeType ?? 'application/octet-stream';
+      final r = await _bridge.uploadAttachment(file.name, mime, bytes);
+      if (mounted) {
+        setState(() => _pendingAttachments.add({
+              'url': r['url']?.toString() ?? '',
+              'name': r['name']?.toString() ?? file.name,
+              'mime': mime,
+              'size': r['size'] ?? bytes.length,
+            }));
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = '附件上传失败：$e');
+    } finally {
+      if (mounted) setState(() => _uploading = false);
     }
   }
 
@@ -640,8 +682,95 @@ class _VcpShellState extends State<VcpShell> {
     return Padding(
       padding: EdgeInsets.fromLTRB(
           16, 0, 16, 12 + MediaQuery.viewInsetsOf(context).bottom),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
+          // #18 项 8：待发送附件 chips（上传中/已上传可移除）
+          if (_pendingAttachments.isNotEmpty || _uploading)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
+                children: [
+                  if (_uploading)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 6),
+                      child: SizedBox.square(
+                          dimension: 12,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 1.4, color: cyan)),
+                    ),
+                  Expanded(
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        for (final a in _pendingAttachments)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(10),
+                              color: Colors.white.withValues(alpha: 0.06),
+                              border: Border.all(
+                                  color: cyan.withValues(alpha: 0.3),
+                                  width: 0.7),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                    (a['mime']?.toString() ?? '')
+                                            .startsWith('image/')
+                                        ? Icons.image_rounded
+                                        : Icons.insert_drive_file_rounded,
+                                    size: 12,
+                                    color: cyan),
+                                const SizedBox(width: 4),
+                                ConstrainedBox(
+                                  constraints:
+                                      const BoxConstraints(maxWidth: 140),
+                                  child: Text(a['name']?.toString() ?? '',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                          color: Color(0xFF9FC6E8),
+                                          fontSize: 10.5)),
+                                ),
+                                const SizedBox(width: 4),
+                                InkWell(
+                                  onTap: () => setState(() =>
+                                      _pendingAttachments.remove(a)),
+                                  child: const Icon(Icons.close_rounded,
+                                      size: 12, color: cyanFaint),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          Row(
+        children: [
+          // #18 项 8：附件入口（+）
+          BouncyPress(
+            scale: 0.88,
+            onTap: _attach,
+            child: Container(
+              width: 36,
+              height: 44,
+              margin: const EdgeInsets.only(right: 8),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(13),
+                color: Colors.white.withValues(alpha: 0.05),
+                border: Border.all(color: cyan.withValues(alpha: 0.25), width: 0.8),
+              ),
+              child: const Icon(Icons.add_rounded, size: 20, color: Color(0xFF9FC6E8)),
+            ),
+          ),
           Expanded(
             child: Container(
               decoration: BoxDecoration(
@@ -711,6 +840,8 @@ class _VcpShellState extends State<VcpShell> {
                     child: const Icon(Icons.arrow_upward_rounded, color: Color(0xFF03101F), size: 22),
                   ),
                 ),
+          ],
+          ),
         ],
       ),
     );

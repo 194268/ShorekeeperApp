@@ -74,6 +74,38 @@ class AgyConnectorClient extends ChangeNotifier {
   bool isHistoryLoading(String sessionId) =>
       _loadingHistory.contains(sessionId);
 
+  /// #18：等待回复（prompt 已发、agent 侧尚无任何输出帧）。这是「发送后
+  /// 界面毫无动静」的补洞——awaiting 期间 UI 显示「正在回复…·N 秒」并把
+  /// 发送钮切到打断。turn 帧（user 回显除外）/ turn_state / turn_end /
+  /// history_end / error 都会收束它；另有 180s 兜底定时（帧丢失自愈）。
+  final Map<String, Timer> _awaiting = {};
+
+  /// 等待起点（UI 显示「已等待 N 秒」）。
+  final Map<String, DateTime> _awaitingSince = {};
+
+  bool isAwaitingReply(String sessionId) => _awaiting.containsKey(sessionId);
+
+  DateTime? awaitingSince(String sessionId) => _awaitingSince[sessionId];
+
+  void _markAwaiting(String sessionId) {
+    if (sessionId.isEmpty || !connected) return;
+    _awaiting[sessionId]?.cancel();
+    _awaitingSince[sessionId] = DateTime.now();
+    _awaiting[sessionId] = Timer(const Duration(seconds: 180), () {
+      if (_awaiting.remove(sessionId) != null) {
+        _awaitingSince.remove(sessionId);
+        _appendTurn(sessionId, 'system',
+            '（已等待 180 秒仍无回复——PC 连接器或 agent 无响应，可重试或检查 PC 侧）');
+        notifyListeners();
+      }
+    });
+  }
+
+  void _clearAwaiting(String sessionId) {
+    _awaiting.remove(sessionId)?.cancel();
+    _awaitingSince.remove(sessionId);
+  }
+
   /// 该会话是否正在流式回复（有 streaming turn）。
   bool isStreaming(String sessionId) =>
       transcriptOf(sessionId).any((t) => t.streaming);
@@ -302,9 +334,11 @@ class AgyConnectorClient extends ChangeNotifier {
   /// 新会话（session/new → session_new 回帧切 active）。
   void newSession() => _send({'type': 'new'});
 
-  /// 发言（#17：可带附件 → 连接器翻 ACP 内容块）。
+  /// 发言（#17：可带附件 → 连接器翻 ACP 内容块；#18：发送即进入
+  /// 「等待回复」态——连接器同帧回显 user turn，UI 立现自己发的消息）。
   void sendPrompt(String sessionId, String text,
       {List<AgyPendingAttachment>? attachments}) {
+    _markAwaiting(sessionId);
     _send({
       'type': 'prompt',
       'sessionId': sessionId,
@@ -319,6 +353,7 @@ class AgyConnectorClient extends ChangeNotifier {
             },
         ],
     });
+    notifyListeners();
   }
 
   /// 打断。
@@ -410,14 +445,28 @@ class AgyConnectorClient extends ChangeNotifier {
         }
       case 'turn':
         final sid = frame['sessionId']?.toString() ?? '';
-        _appendTurn(
-            sid, frame['kind']?.toString() ?? 'text', frame['text']?.toString() ?? '');
+        final kind = frame['kind']?.toString() ?? 'text';
+        // #18：agent 侧第一帧（text/thinking/step/system）收束「等待回复」；
+        // user 回显帧不收束（它是连接器对 prompt 的即时回显）。
+        if (kind != 'user') _clearAwaiting(sid);
+        _appendTurn(sid, kind, frame['text']?.toString() ?? '');
+      case 'turn_state':
+        // #18：waiting→streaming→idle（连接器按 ACP 输出推进）。
+        final sid = frame['sessionId']?.toString() ?? '';
+        final st = frame['state']?.toString() ?? '';
+        if (st == 'waiting') {
+          _markAwaiting(sid);
+        } else {
+          _clearAwaiting(sid);
+        }
       case 'turn_end':
         final sid = frame['sessionId']?.toString() ?? '';
         _endTurns(sid);
+        _clearAwaiting(sid);
       case 'history_end':
         final sid = frame['sessionId']?.toString() ?? '';
         _endTurns(sid);
+        _clearAwaiting(sid);
         _loadingHistory.remove(sid);
       case 'session_state':
         // #17：modes + configOptions（session/new|load 响应 / update 转发）。
@@ -460,6 +509,13 @@ class AgyConnectorClient extends ChangeNotifier {
         final code = frame['code']?.toString() ?? '';
         final msg = frame['message']?.toString() ?? '';
         _error = '连接器错误（$code）：$msg';
+        // #18：错误帧也收束等待态，并落进当前会话转录（纯状态字段只在
+        // 卡片上闪一下，对话区可见才能「明确显示错误原因」）。
+        final esid = activeSessionId;
+        if (esid != null && esid.isNotEmpty) {
+          _clearAwaiting(esid);
+          _appendTurn(esid, 'system', '（连接器错误：$msg）');
+        }
       case 'approval':
         approvals.add(AgyApproval(
           id: frame['id']?.toString() ?? '',
@@ -492,6 +548,10 @@ class AgyConnectorClient extends ChangeNotifier {
 
   @override
   void dispose() {
+    for (final t in _awaiting.values) {
+      t.cancel();
+    }
+    _awaiting.clear();
     _sub?.cancel();
     _ws?.close();
     super.dispose();
